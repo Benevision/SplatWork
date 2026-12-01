@@ -1451,7 +1451,18 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
             pose_refiner.step()
 
         if isinstance(strategy, DefaultStrategy):
-            strategy.step_post_backward(params, optimizers, strategy_state, step, info, packed=False)
+            # Roadmap Q12: gsplat <= 1.5.3 never resets opacities (`== 0 & step > 0` is always false), later
+            # versions do, and with the reset every third-thousandth step halved the splat count. Off unless
+            # asked for, whatever gsplat is installed: on a reset step the interval is out of reach for this
+            # one call (which also skips that call's large-splat pruning; every other call still prunes).
+            skip_reset = not cfg.opacityReset and step > 0 and step % cfg.opacityResetInterval == 0
+            if skip_reset:
+                object.__setattr__(strategy, "reset_every", 1 << 62)
+            try:
+                strategy.step_post_backward(params, optimizers, strategy_state, step, info, packed=False)
+            finally:
+                if skip_reset:
+                    object.__setattr__(strategy, "reset_every", cfg.opacityResetInterval)
         else:
             cap_was = strategy.cap_max
             if (cfg.mcmcGrowthMaxFaint > 0 and cfg.densifyStart < step < densify_stop

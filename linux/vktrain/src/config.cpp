@@ -102,6 +102,7 @@ std::map<std::string, Field> fieldMap(TrainConfig& c) {
         {"densifyInterval", {Field::Int, &c.densifyInterval}},
         {"densifyGradThreshold", {Field::Float, &c.densifyGradThreshold}},
         {"absGrad", {Field::Bool, &c.absGrad}},
+        {"opacityReset", {Field::Bool, &c.opacityReset}},
         {"opacityResetInterval", {Field::Int, &c.opacityResetInterval}},
         {"pruneOpacity", {Field::Float, &c.pruneOpacity}},
         {"lrPosition", {Field::Float, &c.lrPosition}},

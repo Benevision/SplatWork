@@ -1136,7 +1136,7 @@ int runTraining(const TrainOptions& opt, const TrainConfig& cfg, Control& ctl, E
                 if (cfg.longAxisSplit) spreadCloneGroups(s);
                 upload(s);
             } else if (!mcmc && step < densifyStop) {
-                bool reset = opt.opacityReset && step % cfg.opacityResetInterval == 0 && step > 0;
+                bool reset = (opt.opacityReset || cfg.opacityReset) && step % cfg.opacityResetInterval == 0 && step > 0;
                 if (refineNow || reset) {
                     SplatState s;
                     download(s);

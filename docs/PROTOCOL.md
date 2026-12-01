@@ -127,7 +127,8 @@ Shared by the Metal trainer and the CUDA worker. Every key is optional; defaults
 | `densifyInterval` | int | 100 | steps between densification passes |
 | `densifyGradThreshold` | float | 0.0002 | ADC: screen-space gradient threshold (NDC units) |
 | `absGrad` | bool | false | ADC: use AbsGS absolute gradients (threshold auto ×4 → 0.0008) |
-| `opacityResetInterval` | int | 3000 | ADC: reset opacities every N steps |
+| `opacityReset` | bool | false | ADC: reset opacities to 2 × `pruneOpacity` every `opacityResetInterval` steps (off in all three trainers; with gsplat ≤ 1.5.3 the gsplat trainer cannot reset) |
+| `opacityResetInterval` | int | 3000 | ADC: the reset interval when `opacityReset` is on; also the step after which over-large splats are pruned |
 | `pruneOpacity` | float | 0.005 | gaussians below this opacity are dead/pruned |
 | `lrPosition` | float | 0.00016 | initial position LR (multiplied by sceneExtent) |
 | `lrPositionFinal` | float | 0.0000016 | final position LR (exponential decay) |

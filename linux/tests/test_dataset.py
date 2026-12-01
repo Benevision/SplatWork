@@ -162,6 +162,7 @@ def test_config_defaults_and_unknown_keys():
     assert cfg.effective_depth_weight(True) == 0.1
     assert cfg.effective_depth_weight(False) == 0.0
     assert cfg.effective_opacity_reg() == 0.01
+    assert cfg.opacityReset is False and TrainingConfig.from_dict({"opacityReset": True}).opacityReset is True
 
 
 def test_config_adaptive_resolution():

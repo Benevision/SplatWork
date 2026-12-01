@@ -34,6 +34,7 @@ struct TrainConfig {
     int64_t densifyInterval = 100;
     double densifyGradThreshold = 0.0002;
     bool absGrad = false;
+    bool opacityReset = false;   // adaptive: textbook opacity reset; off, as in the other trainers (roadmap Q12)
     int64_t opacityResetInterval = 3000;
     double pruneOpacity = 0.005;
     double lrPosition = 0.00016;

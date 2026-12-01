@@ -45,6 +45,7 @@ class TrainingConfig:
     densifyInterval: int = 100
     densifyGradThreshold: float = 0.0002
     absGrad: bool = False
+    opacityReset: bool = False       # adaptive: off in all three trainers (roadmap Q12); see trainer.py
     opacityResetInterval: int = 3000
     pruneOpacity: float = 0.005
     lrPosition: float = 0.00016

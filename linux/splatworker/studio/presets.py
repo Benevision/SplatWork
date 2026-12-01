@@ -46,6 +46,7 @@ TRAIN_FIELDS: List[tuple] = [
     ("train.densifyInterval", "densifyInterval", "int", (1, 10_000)),
     ("train.gradThreshold", "densifyGradThreshold", "float", (0.0, 0.01)),
     ("train.absGrad", "absGrad", "bool", None),
+    ("train.opacityResetOn", "opacityReset", "bool", None),
     ("train.opacityReset", "opacityResetInterval", "int", (0, 100_000)),
     ("train.pruneOpacity", "pruneOpacity", "float", (0.0, 0.5)),
     ("train.initialOpacity", "initialOpacity", "float", (0.001, 1.0)),
