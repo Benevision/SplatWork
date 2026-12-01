@@ -291,6 +291,7 @@ Update this table whenever an issue is touched. "Fixes so far" is there so the n
 | Q8 | Block seams and per-block colour | Hard crop by centre; per-block grid mean; sky from one block | none; never measured | Open (milestone 5) |
 | Q9 | Camera solve fragility (video, fisheye, drone) | About 12 fix commits; drone places 904 of 1,225 photos | many | Partly solved; needs benchmark numbers |
 | Q11 | Off-angle views smear into needles and streaks | Van capture, adaptive, 2026-11-17: clean from the capture direction, broken lettering and streaks from a side angle; earlier sliding-door report. Measured with the holdout-sector score (`tools/eval/novel_views.py sector`, [Q11_OFF_ANGLE.md](Q11_OFF_ANGLE.md)): van sector 15.04 dB against 19.99 dB for ordinary held-out photos | 1 that worked (2026-11-17): the Mac's adaptive strategy pruned every splat drawn wider than 10 % of a photo, deleting close-range surfaces while it densified; removed, with no reset on the last densify step and no evaluation right after a reset → van sector 17.84 dB (+2.8), ordinary 22.24 (+2.3); bedroom sector +1.3, ordinary +0.9. 2 more on 2026-11-18, both Mac-only departures from the other trainers: the colour grid ran on locked-exposure captures (off now: +0.4 to +0.6 dB), and opacity resets (off now: van low views +0.6 dB, needles 39 % → 22 %, benchmark scene +1.3 dB). Measured and not adopted (all within ±0.3 dB noise): larger splat budget and the High preset, neighbouring-view photo consistency, warped pseudo-views from LiDAR depth, opacity decay, needle limit 4, flatness, LiDAR depth weight 0.5, SH degree 1, SH band penalty, solid-or-gone opacity (kept as an off-by-default Mac option: 38 % fewer splats), contribution pruning (40 % fewer splats, same scores); `opacityReg` 0.001 earlier | **Open, improved.** Sector views are still 4.4 dB below ordinary ones. Next: multi-view depth / normal consistency (PGSR style, not yet implemented); how much of the gap is missing coverage; the same sector split on gsplat and Vulkan |
+| Q12 | gsplat Adaptive barely densifies | Van block 1, gsplat 1.6.0, 2026-11-18: 33,060 splats and 18.60 dB held-out, against 375,000 splats for the Vulkan trainer on the same settings. gsplat after 1.5.3 resets opacities every 3,000 steps (1.5.3 never did, through a precedence bug the Vulkan trainer copies), and each reset halves the count | none | **Open, cause found.** Two test runs on the PC are unread (`j6280a5d014b`, `je690eb042f1`). Then: no resets by default in the gsplat trainer whatever the gsplat version, measured on held-out views |
 | Q10 | Capture blur | Earlier limits were undone by ARKit | 5; confirmed at 1/250 s on a phone 2026-11-16 | Solved for LiDAR mode; Stereo mode has no motion gate |
 | R1 | Memory exhaustion | 5 incidents incl. two kernel panics | 5 local guards | Open: one budget (milestone 4) |
 | R2 | GPU slots, queueing, migration | 7 releases in 3 days; a job queued for ever beside an idle GPU (fixed 1.7.15) | 1.7.3 – 1.7.15 | Works on the RTX 4080 + 610M (migration confirmed 2026-11-17); needs the soak test |
@@ -404,6 +405,22 @@ against the 3.1 M run (25.0 against 25.9), so the dead splats are not the whole 
 under opacity 0.005 at the end. The gap between training and held-out views is 4.2 dB for MCMC. Next: find why
 gsplat Adaptive does not densify here, then repeat this pair; a Vulkan Adaptive run with the same 44 held-out
 photos would give the missing cross-trainer number.
+
+**Why gsplat Adaptive stays small (Issue Q12), 2026-11-20:** the installed gsplat decides whether opacities are
+reset. gsplat 1.5.3's `DefaultStrategy` tests `step % reset_every == 0 & step > 0`, which Python reads as a
+chained comparison that is always false, so it never resets; the Vulkan trainer copies that on purpose. Later
+gsplat (the PC has 1.6.0; `linux/pyproject.toml` allows `gsplat>=1.4,<2`) writes `and`, so it resets every
+`opacityResetInterval` (3,000) steps. In `j483670f28fd` the count halves after every reset: 79,693 at 2,900 →
+30,570 at 3,300; 68,225 at 8,200 → 38,308 at 9,300; 78,725 at 12,000 → 44,939 at 13,100; 83,974 at 18,000 →
+27,881 at 18,700, and densification stops at 19,000 before it recovers. The reset sets opacity to
+2 × `pruneOpacity`, the Mac sends `opacityReg` 0.01, and the next refinement 100 steps later prunes whatever
+has fallen under `pruneOpacity`. So "the other two never reset" (milestone note above) is true only of gsplat
+≤ 1.5.3. Tests queued on the PC, same block and held-out set: `opacityResetInterval` 100,000 (`j6280a5d014b`:
+106,478 splats at step 4,193 where the reset run had about 43,000) and resets with `opacityReg` 0
+(`je690eb042f1`). **Final held-out scores not read: the PC's worker was not reachable on 2026-12-01.** Proposed
+fix once they are read: the gsplat trainer never resets by default, like the other two (the Mac stopped
+resetting in `61b19f5`), independent of the gsplat version, with large-splat pruning still starting at step
+3,000.
 
 No default has changed. Next: find why the default noise diverges on this scene and not at a 1 M cap (the noise
 is scaled by each splat's covariance and by low opacity, so large faint splats move furthest), then fix the form
