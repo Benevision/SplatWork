@@ -61,7 +61,6 @@ class TrainingConfig:
     noiseLR: float = 500000.0
     # MCMC adds no splats on a refinement pass where more than this share of the splats is nearly transparent
     # (opacity <= pruneOpacity); relocation still runs. 0 = off (gsplat's behaviour). Roadmap Q1.
-    mcmcGrowthMaxFaint: float = 0.0
     antialiased: bool = True
     depthWeight: float = 0.0
     background: str = "random"
@@ -195,7 +194,7 @@ class TrainingConfig:
         for name in ("lrPosition", "lrPositionFinal", "lrColor", "lrSHRest", "lrOpacity",
                      "lrScale", "lrRotation", "bilateralGridLR"):
             need(getattr(self, name) > 0, f"{name} must be > 0")
-        for name in ("opacityReg", "scaleReg", "noiseLR", "mcmcGrowthMaxFaint", "depthWeight", "densifyGradThreshold", "bilateralGridTV", "backgroundShell"):
+        for name in ("opacityReg", "scaleReg", "noiseLR", "depthWeight", "densifyGradThreshold", "bilateralGridTV", "backgroundShell"):
             need(getattr(self, name) >= 0, f"{name} must be >= 0")
 
     # ------------------------------------------------------- resolved defaults

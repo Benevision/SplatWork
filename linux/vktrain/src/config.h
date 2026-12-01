@@ -48,7 +48,6 @@ struct TrainConfig {
     double opacityReg = 0.01;
     double scaleReg = 0.01;
     double noiseLR = 500000.0;
-    double mcmcGrowthMaxFaint = 0.0;   // MCMC: no growth while more than this share is nearly transparent (0: off)
     bool antialiased = true;
     double depthWeight = 0.0;
     std::string background = "random";

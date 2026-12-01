@@ -258,7 +258,6 @@ McmcResult mcmcRefine(SplatState& s, const McmcParams& prm, HostRng& rng) {
     // _add_new_gs: grow by 5 % up to the cap, new copies of splats sampled by opacity
     int64_t target = std::min<int64_t>(prm.capMax, int64_t(1.05 * n));
     int64_t add = std::max<int64_t>(0, target - n);
-    if (prm.growthMaxFaint > 0 && double(dead.size()) > prm.growthMaxFaint * double(n)) add = 0;   // roadmap Q1
     if (add > 0) {
         std::vector<double> all(static_cast<size_t>(n));
         for (int i = 0; i < n; i++) all[size_t(i)] = sigmoid(s.p.opLogit[size_t(i)]);

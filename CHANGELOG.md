@@ -16,6 +16,12 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
   left the local colour grid running; the Linux trainers train such captures with no correction. The Mac now does
   the same. Measured on two captures with a band of low photos held out (low views / ordinary held-out views):
   van 20.22 / 22.33 → 20.62 / 22.73 dB, bedroom 20.05 / 20.90 → 20.67 / 21.58 dB.
+- **SplatWork for Linux 1.7.19 — adaptive training on NVIDIA keeps its splats; the growth pause is removed.**
+  Newer gsplat versions (1.6.0 on the test PC) reset every opacity each 3,000 steps, which older versions never
+  did, and each reset halved the splat count of an adaptive run. The NVIDIA trainer now never resets unless the
+  new `opacityReset` setting is on, the same as the Mac and Vulkan trainers. Measured on a van block with 44
+  held-out photos: 18.60 → 20.69 dB, 33,060 → 504,859 splats. `mcmcGrowthMaxFaint` (1.7.18) was measured, did not
+  stop the MCMC collapse, and is removed from all three trainers.
 - **SplatWork for Linux 1.7.18 — an experimental MCMC growth pause (off by default); the 1.7.16 noise limit is
   removed.** The noise limit `noiseMaxSigma` was measured and did not help, so it is gone. The 1.7.17 statistics
   showed what the failing runs do: most splats go nearly transparent and drift away from the scene. The new setting

@@ -52,7 +52,6 @@ SplatState initSplats(const std::vector<float>& xyz, const std::vector<float>& r
 struct McmcParams {
     int64_t capMax = 1500000;
     double minOpacity = 0.005;
-    double growthMaxFaint = 0.0;   // no growth on a pass where more than this share is dead (0: off)
 };
 struct McmcResult { size_t relocated = 0, added = 0; };
 // gsplat MCMCStrategy refinement (relocate, then add) on the host copy.

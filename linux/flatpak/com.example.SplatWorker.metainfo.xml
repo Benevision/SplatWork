@@ -81,6 +81,11 @@
   </branding>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.7.19" date="2026-12-02">
+      <description>
+        <p>Adaptive training on NVIDIA no longer resets opacities, which had cut the splat count to a fraction with newer gsplat versions. The experimental setting mcmcGrowthMaxFaint is removed.</p>
+      </description>
+    </release>
     <release version="1.7.18" date="2026-11-18">
       <description>
         <p>Experimental MCMC setting mcmcGrowthMaxFaint (off by default); the noiseMaxSigma setting of 1.7.16 is removed.</p>

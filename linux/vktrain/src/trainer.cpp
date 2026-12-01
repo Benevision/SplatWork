@@ -1130,7 +1130,6 @@ int runTraining(const TrainOptions& opt, const TrainConfig& cfg, Control& ctl, E
                 McmcParams mp;
                 mp.capMax = cfg.maxGaussians;
                 mp.minOpacity = cfg.pruneOpacity;
-                mp.growthMaxFaint = cfg.mcmcGrowthMaxFaint;
                 mcmcRefine(s, mp, rng);
                 mcmcNoise(s, noiseScaler, uint32_t(cfg.seed), uint32_t(step));
                 if (cfg.longAxisSplit) spreadCloneGroups(s);

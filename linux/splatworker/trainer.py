@@ -1464,18 +1464,8 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
                 if skip_reset:
                     object.__setattr__(strategy, "reset_every", cfg.opacityResetInterval)
         else:
-            cap_was = strategy.cap_max
-            if (cfg.mcmcGrowthMaxFaint > 0 and cfg.densifyStart < step < densify_stop
-                    and step % cfg.densifyInterval == 0):
-                # roadmap Q1: no new splats while too many are nearly transparent (relocation still runs)
-                faint = float((torch.sigmoid(params["opacities"].data.flatten()) <= cfg.pruneOpacity).float().mean())
-                if faint > cfg.mcmcGrowthMaxFaint:
-                    object.__setattr__(strategy, "cap_max", int(params["means"].shape[0]))
-                    if step % 500 == 0:
-                        log(f"step {step}: growth paused, {100 * faint:.0f}% of the splats are nearly transparent")
             strategy.step_post_backward(params, optimizers, strategy_state, step, info,
                                         lr=pos_sched.get_last_lr()[0])
-            object.__setattr__(strategy, "cap_max", cap_was)
             if (cfg.longAxisSplit and cfg.densifyStart < step < densify_stop
                     and step % cfg.densifyInterval == 0):
                 spread_clone_groups(torch, params)

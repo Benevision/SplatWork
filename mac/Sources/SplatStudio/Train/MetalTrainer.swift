@@ -1599,7 +1599,6 @@ final class MetalTrainer: @unchecked Sendable {
             }
         }
         // roadmap Q1: no new splats while too many are nearly transparent
-        if config.mcmcGrowthMaxFaint > 0 && Float(dead.count) > config.mcmcGrowthMaxFaint * Float(n) { return }
         // grow by 5 % up to the cap
         // 5 % per pass (3DGS-MCMC), or faster when that pace could not reach the budget before
         // densification ends (sparse initialisations).
