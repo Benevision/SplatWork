@@ -829,7 +829,8 @@ int runTraining(const TrainOptions& opt, const TrainConfig& cfg, Control& ctl, E
             if (opt.jobDir.empty()) return;
             Params p;
             gs.getParams(p);
-            size_t n = writeGaussianPly((fs::path(opt.jobDir) / "checkpoint.ply").string(), p, int(cfg.shDegree), scenUp);
+            size_t n = writeGaussianPly((fs::path(opt.jobDir) / "checkpoint.ply").string(), p, int(cfg.shDegree), scenUp,
+                                        cfg.antialiased);
             em.log(fmt("step %lld: checkpoint written (%zu splats)", (long long)step, n));
             em.emit({{"type", "checkpoint"}, {"step", step}});
         };
@@ -1263,7 +1264,8 @@ int runTraining(const TrainOptions& opt, const TrainConfig& cfg, Control& ctl, E
                 keep[size_t(i)] = in;
             }
         }
-        size_t finalN = writeGaussianPly(opt.outPath, p, int(cfg.shDegree), scenUp, region ? &keep : nullptr);
+        size_t finalN = writeGaussianPly(opt.outPath, p, int(cfg.shDegree), scenUp, cfg.antialiased,
+                                         region ? &keep : nullptr);
         std::string rp = opt.resumePath();
         if (!rp.empty()) { std::error_code ec; fs::remove(rp, ec); }   // finished: the saved state is no longer needed
         double elapsed = elapsedBefore + seconds(tStart, Clock::now());

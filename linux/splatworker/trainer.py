@@ -790,7 +790,7 @@ def background_shell(ds: DatasetInfo, n: int) -> np.ndarray:
     return (centre + r * np.stack([rad * np.cos(th), y, rad * np.sin(th)], 1)).astype(np.float32)
 
 
-def export_ply(splats, path: Path, region_box=None, up=None) -> int:
+def export_ply(splats, path: Path, region_box=None, up=None, antialiased: bool = False) -> int:
     import torch
 
     with torch.no_grad():
@@ -810,7 +810,7 @@ def export_ply(splats, path: Path, region_box=None, up=None) -> int:
         means_np = get("means")
         write_gaussian_ply(path, means_np, get("sh0"),
                            get("shN") if splats["shN"].shape[1] > 0 else None,
-                           get("opacities"), get("scales"), get("quats"), up=up)
+                           get("opacities"), get("scales"), get("quats"), up=up, antialiased=antialiased)
         return int(means_np.shape[0])
 
 
@@ -1252,7 +1252,7 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
     def write_checkpoint(step: int) -> None:
         dst = Path(checkpoint_path)
         tmp = dst.with_name(dst.name + ".tmp")
-        n_out = export_ply(params, tmp, up=scene_up)
+        n_out = export_ply(params, tmp, up=scene_up, antialiased=cfg.antialiased)
         tmp.replace(dst)
         log(f"step {step}: checkpoint written ({n_out} splats)")
         progress.checkpoint(step)
@@ -1535,7 +1535,7 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
                 except Exception as e:      # a diagnostic must never stop training
                     log(f"splat stats unavailable: {e}")
 
-    final_n = export_ply(params, Path(out_path), up=scene_up)
+    final_n = export_ply(params, Path(out_path), up=scene_up, antialiased=cfg.antialiased)
     if resume_path is not None:
         Path(resume_path).unlink(missing_ok=True)   # finished: the saved state is no longer needed
     if skybox is not None:

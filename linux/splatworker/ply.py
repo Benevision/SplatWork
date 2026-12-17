@@ -60,11 +60,14 @@ def write_gaussian_ply(
     log_scales: np.ndarray,
     quats_wxyz: np.ndarray,
     up=None,
+    antialiased: bool = False,
 ) -> None:
     """Write a standard 3DGS PLY atomically (tmp file + rename).
 
     ``up`` (the scene's up direction, from the dataset) is recorded as ``comment splatstudio_up x y z`` so
-    SplatWork opens the result the right way up (other viewers ignore comments).
+    SplatWork opens the result the right way up (other viewers ignore comments). ``antialiased`` (trained
+    with the anti-aliased rasteriser) is recorded as ``comment splatstudio_antialiased 1`` so SplatWork draws
+    it the way it was trained; without it the splat renders denser and scores 1–2 dB lower.
 
     Args:
         means: [N, 3]
@@ -104,6 +107,8 @@ def write_gaussian_ply(
     if up is not None:
         u = [float(x) for x in np.asarray(up, dtype=np.float64).reshape(3)]
         header.append(f"comment splatstudio_up {u[0]:.6g} {u[1]:.6g} {u[2]:.6g}")
+    if antialiased:
+        header.append("comment splatstudio_antialiased 1")
     header.append(f"element vertex {n}")
     header += [f"property float {p}" for p in names]
     header.append("end_header")

@@ -13,9 +13,10 @@ namespace vkt {
 void readPointCloud(const std::string& path, std::vector<float>& xyz, std::vector<float>& rgb);
 
 // Splats `keep` (all when empty) of p as a 3DGS PLY, written atomically (tmp + rename). SH coefficients above
-// shDegree are written as zero; `up` (3 values, may be null) becomes "comment splatstudio_up x y z".
+// shDegree are written as zero; `up` (3 values, may be null) becomes "comment splatstudio_up x y z";
+// `antialiased` (trained with the opacity-compensated rasteriser) becomes "comment splatstudio_antialiased 1".
 // Returns the number of splats written.
-size_t writeGaussianPly(const std::string& path, const Params& p, int shDegree, const double* up,
+size_t writeGaussianPly(const std::string& path, const Params& p, int shDegree, const double* up, bool antialiased,
                         const std::vector<uint8_t>* keep = nullptr);
 
 constexpr size_t PREVIEW_MAX_SPLATS = 400000;

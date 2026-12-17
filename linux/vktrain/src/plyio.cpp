@@ -160,7 +160,8 @@ void readPointCloud(const std::string& path, std::vector<float>& xyz, std::vecto
     throw Error("PLY has no vertex element");
 }
 
-size_t writeGaussianPly(const std::string& path, const Params& p, int shDegree, const double* up, const std::vector<uint8_t>* keep) {
+size_t writeGaussianPly(const std::string& path, const Params& p, int shDegree, const double* up, bool antialiased,
+                        const std::vector<uint8_t>* keep) {
     const int nCols = 62;   // x y z nx ny nz f_dc×3 f_rest×45 opacity scale×3 rot×4
     std::vector<float> data;
     data.reserve(size_t(p.n) * nCols);
@@ -188,6 +189,7 @@ size_t writeGaussianPly(const std::string& path, const Params& p, int shDegree, 
         std::snprintf(buf, sizeof buf, "comment splatstudio_up %.6g %.6g %.6g\n", up[0], up[1], up[2]);
         h += buf;
     }
+    if (antialiased) h += "comment splatstudio_antialiased 1\n";
     h += "element vertex " + std::to_string(written) + "\n";
     std::vector<std::string> names = {"x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2"};
     for (int i = 0; i < 45; i++) names.push_back("f_rest_" + std::to_string(i));

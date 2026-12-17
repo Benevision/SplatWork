@@ -6,6 +6,15 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **Saved PLY files keep their anti-aliasing setting.** All three trainers train with anti-aliasing on by
+  default, but the Mac's PLY export and the Linux trainers' PLY output did not record it, and the Mac did not read
+  it from a PLY. A trained splat saved as `.ply` and opened again was therefore drawn without opacity compensation:
+  denser, and scored lower. Measured: room capture 22.18 dB as trained against 21.98 dB reopened; a 48-photo drone
+  scene 22.47 against 20.64 dB. Every writer now records `comment splatstudio_antialiased 1` and the Mac reads it,
+  as SPZ and the compressed PLY already did. PLYs saved before this change have no mark: open them with
+  anti-aliasing switched on in the viewer settings, or pass `--aa` to `--eval`. Other tools' PLYs are unchanged
+  (classic 3DGS).
+
 - **Mac: the adaptive strategy no longer resets opacities.** Every 3,000 steps the Mac trainer made every splat
   nearly transparent; the Linux trainers never did. On a vehicle capture the resets nearly doubled the thin
   needle-shaped splats (22 % → 39 %) and cost 0.6 dB from new angles. Now off by default, with a switch in the

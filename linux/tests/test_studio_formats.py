@@ -53,6 +53,38 @@ def test_ply_sh_degree_export_and_worker_ply(tmp_path):
     np.testing.assert_allclose(h.sh[:, 1:4], g.sh[:, 1:4])
     np.testing.assert_allclose(h.sh[:, 4:], 0)
     np.testing.assert_allclose(h.up, [0, 0, 1])
+    assert not h.antialiased
+
+
+def test_worker_ply_records_antialiased(tmp_path):
+    """The trainers' PLY carries the anti-aliased flag, or SplatWork draws an anti-aliased splat without opacity
+    compensation (denser, 1–2 dB lower held-out PSNR). Other tools' PLYs have no flag and stay classic."""
+    from splatworker.ply import write_gaussian_ply
+
+    g = cloud(degree=1)
+    args = (g.positions, g.sh[:, 0], g.sh[:, 1:4], g.opacity_logits, g.log_scales, g.rotations)
+    write_gaussian_ply(tmp_path / "aa.ply", *args, up=[0, 0, 1], antialiased=True)
+    head = (tmp_path / "aa.ply").read_bytes()[:400].decode("ascii", "replace")
+    assert "comment splatstudio_antialiased 1\n" in head
+    assert head.index("comment splatstudio_antialiased") < head.index("element vertex")
+    assert formats.load(tmp_path / "aa.ply").antialiased
+    write_gaussian_ply(tmp_path / "classic.ply", *args)
+    assert "splatstudio_antialiased" not in (tmp_path / "classic.ply").read_bytes()[:400].decode("ascii", "replace")
+    assert not formats.load(tmp_path / "classic.ply").antialiased
+
+
+def test_trainer_export_passes_antialiased(tmp_path):
+    torch = pytest.importorskip("torch")
+    from splatworker.trainer import export_ply
+
+    n = 4
+    splats = {"means": torch.zeros(n, 3), "sh0": torch.zeros(n, 1, 3), "shN": torch.zeros(n, 0, 3),
+              "opacities": torch.zeros(n), "scales": torch.zeros(n, 3),
+              "quats": torch.tensor([[1.0, 0, 0, 0]]).repeat(n, 1)}
+    export_ply(splats, tmp_path / "t.ply", up=[0, 0, 1], antialiased=True)
+    assert formats.load(tmp_path / "t.ply").antialiased
+    export_ply(splats, tmp_path / "c.ply", up=[0, 0, 1])
+    assert not formats.load(tmp_path / "c.ply").antialiased
 
 
 def test_point_cloud_ply_opens_as_splats(tmp_path):

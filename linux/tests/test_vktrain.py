@@ -148,6 +148,7 @@ def test_training_converges_and_densifies(build_dir, dataset, tmp_path, strategy
     assert len(preview) % 32 == 0 and len(preview) > 0
     header, props, rows = ply_vertices(tmp_path / "r.ply")
     assert "comment splatstudio_up 0 -1 0" in header
+    assert "comment splatstudio_antialiased 1" in header   # antialiased is the default
     assert len(props) == 62 and props[:3] == ["x", "y", "z"] and props[-4:] == ["rot_0", "rot_1", "rot_2", "rot_3"]
     assert len(rows) == done["numGaussians"]
     assert not (tmp_path / "r-job" / "resume.vkstate").exists()
