@@ -33,6 +33,12 @@ final class AppSettings {
             UserDefaults.standard.set(true, forKey: "shutterLimitMigrated")
             if capture.maxShutterSeconds <= 0 { capture.maxShutterSeconds = 1.0 / 250 }
         }
+        // Once: the Coverage overlay (dots coloured by how many directions they were seen from) replaces True
+        // colour, the old default. Choosing True colour again afterwards sticks.
+        if !UserDefaults.standard.bool(forKey: "coverageOverlayMigrated") {
+            UserDefaults.standard.set(true, forKey: "coverageOverlayMigrated")
+            if capture.overlayStyle == .color { capture.overlayStyle = .coverage }
+        }
         if !DeviceInfo.hasLiDAR {
             capture.recordDepth = false
         }

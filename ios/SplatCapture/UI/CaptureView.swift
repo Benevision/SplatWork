@@ -30,16 +30,25 @@ struct CaptureView: View {
             VStack(spacing: 10) {
                 topBar
                 if model.isRecording && settings.capture.showMiniMap {
-                    HStack {
+                    HStack(alignment: .top, spacing: 8) {
                         MiniMapView(keyframes: model.keyframePositions,
                                     camera: model.stats.cameraPosition,
                                     forward: model.stats.cameraForward,
                                     center: model.lookAtCentroid,
                                     sectors: model.orbitSectors)
                             .frame(width: 130, height: 130)
-                            .transition(.scale(scale: 0.8, anchor: .topLeading).combined(with: .opacity))
+                        HeightBandView(spread: model.cameraSpread, current: model.stats.cameraPosition.y)
+                            .frame(height: 130)
                         Spacer()
                     }
+                    .transition(.scale(scale: 0.8, anchor: .topLeading).combined(with: .opacity))
+                }
+                if model.isRecording && showsCoverageOverlay {
+                    HStack {
+                        CoverageLegend(shares: model.surfaceShares)
+                        Spacer()
+                    }
+                    .transition(.opacity)
                 }
                 Spacer()
                 guidanceBanner
@@ -92,6 +101,8 @@ struct CaptureView: View {
             if let summary = model.lastSummary {
                 CaptureFinishedSheet(summary: summary,
                                      autoStopMessage: model.autoStopMessage,
+                                     spread: model.cameraSpread,
+                                     shares: summary.pointCount > 0 ? model.surfaceShares : nil,
                                      onSend: {
                                          model.showFinished = false
                                          Task {
@@ -185,6 +196,9 @@ struct CaptureView: View {
                         .background(.ultraThinMaterial, in: Capsule())
                 }
             }
+            if settings.capture.showOverlay && settings.capture.buildPointCloud && model.stats.hasDepth {
+                overlayToggle
+            }
             Text(model.stats.hasDepth ? "LiDAR" : "No depth")
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 10).padding(.vertical, 6)
@@ -192,6 +206,27 @@ struct CaptureView: View {
                 .foregroundStyle(model.stats.hasDepth ? .green : .secondary)
         }
         .padding(.top, 4)
+    }
+
+    private var showsCoverageOverlay: Bool {
+        settings.capture.showOverlay && settings.capture.buildPointCloud && settings.capture.overlayStyle == .coverage
+            && model.stats.hasDepth
+    }
+
+    /// Switches the dots between Coverage colours and the scene's true colours.
+    private var overlayToggle: some View {
+        @Bindable var s = settings
+        let coverage = settings.capture.overlayStyle == .coverage
+        return Button {
+            s.capture.overlayStyle = coverage ? .color : .coverage
+        } label: {
+            Label(coverage ? "Coverage" : "Colour", systemImage: coverage ? "circle.hexagongrid.fill" : "paintpalette")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(coverage ? "Overlay shows coverage. Show true colour" : "Overlay shows true colour. Show coverage")
     }
 
     private var trackingPill: some View {
@@ -221,6 +256,15 @@ struct CaptureView: View {
                 .foregroundStyle(.white)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .id(msg)
+        } else if let hint = model.coverageHint {
+            Label(hint, systemImage: "arrow.up.and.down.circle.fill")
+                .font(.callout.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(Color.blue.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(.white)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .id(hint)
         } else if !model.isRecording && model.phase == .idle {
             Text("Press record, then walk slowly around your subject.")
                 .font(.footnote)
@@ -314,6 +358,8 @@ struct RecordButton: View {
 struct CaptureFinishedSheet: View {
     let summary: CaptureSummary
     let autoStopMessage: String?
+    let spread: CoverageMath.CameraSpread
+    let shares: CoverageMath.SurfaceShares?
     let onSend: () -> Void
     let onMakeSplat: () -> Void
     let onLibrary: () -> Void
@@ -336,6 +382,7 @@ struct CaptureFinishedSheet: View {
                         LabeledContent("Point cloud", value: "\(summary.pointCount.formatted()) points")
                     }
                 }
+                if spread.keyframes > 0 { coverageSection }
                 if summary.frameCount < 30 {
                     Label("That's only a few frames. Most scenes need 100–400 keyframes covering every side.",
                           systemImage: "exclamationmark.triangle")
@@ -356,6 +403,34 @@ struct CaptureFinishedSheet: View {
             .confirmationDialog("Discard this capture? This deletes it from the iPhone.",
                                 isPresented: $confirmDiscard, titleVisibility: .visible) {
                 Button("Discard", role: .destructive) { onDiscard() }
+            }
+        }
+    }
+
+    /// How varied the viewpoints were: splats hold up only near the heights and directions photographed.
+    @ViewBuilder
+    private var coverageSection: some View {
+        let short = spread.heightSpan < CoverageMath.minHeightSpan
+        let fewUp = spread.lookingUp < CoverageMath.minLookingUp
+        let thin = (shares?.good ?? 1) < 0.5
+        Section {
+            LabeledContent("Height range", value: String(format: "%.1f m", spread.heightSpan))
+                .foregroundStyle(short ? .orange : .primary)
+            LabeledContent("Photos looking up", value: "\(Int((spread.lookingUp * 100).rounded())) %")
+                .foregroundStyle(fewUp ? .orange : .primary)
+            if let shares {
+                LabeledContent("Surfaces seen from 4+ directions", value: "\(Int((shares.good * 100).rounded())) %")
+                    .foregroundStyle(thin ? .orange : .primary)
+            }
+        } header: {
+            Text("Coverage")
+        } footer: {
+            if short || fewUp || thin {
+                Text("The splat will look right near the heights and directions you filmed from, and fall apart further "
+                     + "away. "
+                     + (short ? "Next time, add a pass from knee height and one held high. " : "")
+                     + (fewUp ? "Tilt up at some views. " : "")
+                     + (thin ? "Red and amber areas in the Coverage overlay were seen from few directions: walk around them." : ""))
             }
         }
     }

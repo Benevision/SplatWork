@@ -169,7 +169,7 @@ struct SettingsView: View {
                         Toggle("Coverage overlay", isOn: s.showOverlay)
                     }
                     if app.capture.showOverlay {
-                        Explained("True colour shows points with their real colours; Highlight draws them in a bright tint that stands out against the camera image. Default: True colour.") {
+                        Explained("Coverage colours each point by how many directions it has been seen from: red once, amber 2–3, green 4 or more. Film red and amber areas again from other sides and heights. True colour shows the real colours; Highlight a bright tint. Default: Coverage.") {
                             Picker("Overlay style", selection: s.overlayStyle) {
                                 ForEach(OverlayStyle.allCases) { Text($0.label).tag($0) }
                             }
@@ -178,7 +178,7 @@ struct SettingsView: View {
                             SliderRow(title: "Dot size", value: floatBinding(s.overlayPointSize), range: 1...8, step: 1, unit: "")
                         }
                     }
-                    Explained("Top-down map of your path while recording, with a ring that fills in green as you cover each direction around the subject. Default: On.") {
+                    Explained("Top-down map of your path while recording, with a ring that fills in green as you cover each direction around the subject, and a bar of the heights you've filmed from (orange under 1 m) with the share of photos looking up. Default: On.") {
                         Toggle("Mini-map & orbit hint", isOn: s.showMiniMap)
                     }
                     Explained("A light tap each time a keyframe is saved — lets you keep your eyes on the subject. Default: On.") {

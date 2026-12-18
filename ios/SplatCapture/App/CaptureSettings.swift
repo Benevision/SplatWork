@@ -26,9 +26,15 @@ enum ConfidenceLevel: Int, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum OverlayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
-    case color, highlight
+    case coverage, color, highlight
     var id: String { rawValue }
-    var label: String { self == .color ? "True colour" : "Highlight" }
+    var label: String {
+        switch self {
+        case .coverage: "Coverage"
+        case .color: "True colour"
+        case .highlight: "Highlight"
+        }
+    }
 }
 
 /// What the Capture tab records: ARKit poses with LiDAR depth, or synchronised photo pairs from the wide and
@@ -86,7 +92,8 @@ struct CaptureSettings: Codable, Sendable, Equatable {
     var maxFrames: Int = 1500
 
     var showOverlay: Bool = true
-    var overlayStyle: OverlayStyle = .color
+    /// Coverage colours points by how many directions they were seen from (red 1, amber 2–3, green 4+).
+    var overlayStyle: OverlayStyle = .coverage
     var overlayPointSize: Float = 3
     var showMiniMap: Bool = true
     var haptics: Bool = true

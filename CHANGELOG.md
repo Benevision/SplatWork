@@ -6,6 +6,20 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **SplatWork Capture shows which areas need more coverage during a LiDAR capture.** A splat holds up only near
+  the heights and directions it was photographed from, and the captures checked in the 2026-12-17 audit came from
+  a band about 1 m tall, with 88–95 % of photos looking level or down. Three additions:
+  - the new **Coverage** overlay (now the default; one-time switch from True colour) colours each LiDAR dot by
+    how many directions it has been seen from: red once, amber 2–3, green 4 or more (8 compass sectors × 3
+    heights), with a key giving the share of each;
+  - a **height bar** beside the mini-map shows the range of heights filmed from (orange under 1 m) and the share
+    of photos looking up, and a hint asks for a pass from knee height, or for some upward views when fewer than
+    10 % look up (after 40 keyframes);
+  - the **Capture saved** sheet reports height range, upward views and the share of surfaces seen from 4+
+    directions, with advice for the next capture.
+
+  A button on the capture screen switches the dots between Coverage and True colour.
+
 - **Saved PLY files keep their anti-aliasing setting.** All three trainers train with anti-aliasing on by
   default, but the Mac's PLY export and the Linux trainers' PLY output did not record it, and the Mac did not read
   it from a PLY. A trained splat saved as `.ply` and opened again was therefore drawn without opacity compensation:

@@ -21,6 +21,12 @@ final class CaptureViewModel {
     private(set) var lookAtCentroid: SIMD3<Float>?
     /// 24 sectors around the subject; true = a keyframe looked at the subject from that direction.
     private(set) var orbitSectors = [Bool](repeating: false, count: 24)
+    /// Camera height range and upward views of this recording's keyframes.
+    private(set) var cameraSpread = CoverageMath.CameraSpread()
+    /// Share of the point cloud seen from one, 2–3, or 4+ directions (from the latest overlay snapshot).
+    private(set) var surfaceShares = CoverageMath.SurfaceShares()
+    /// The height or tilt hint to show while recording, if any.
+    var coverageHint: String? { isRecording ? CoverageMath.hint(cameraSpread) : nil }
     private(set) var recordingStart: Date?
     private(set) var lastSummary: CaptureSummary?
     var errorMessage: String?
@@ -30,6 +36,8 @@ final class CaptureViewModel {
     @ObservationIgnored weak var renderer: PointCloudRenderer?
     @ObservationIgnored private var lookAtSum = SIMD3<Float>.zero
     @ObservationIgnored private var lookAtCount = 0
+    @ObservationIgnored private var keyframeHeights: [Float] = []
+    @ObservationIgnored private var keyframeForwardY: [Float] = []
     @ObservationIgnored private var runningSettings: CaptureSettings?
     @ObservationIgnored private var isSessionRunning = false
 
@@ -41,7 +49,11 @@ final class CaptureViewModel {
             Task { @MainActor in self?.handleKeyframe(e) }
         }
         engine.onPoints = { [weak self] snapshot in
-            Task { @MainActor in self?.renderer?.update(snapshot) }
+            Task { @MainActor in
+                guard let self else { return }
+                self.renderer?.update(snapshot)
+                if self.phase == .recording { self.surfaceShares = CoverageMath.shares(snapshot.directions) }
+            }
         }
         engine.onAutoStop = { [weak self] reason in
             Task { @MainActor in
@@ -104,6 +116,10 @@ final class CaptureViewModel {
         lookAtSum = .zero
         lookAtCount = 0
         lookAtCentroid = nil
+        keyframeHeights = []
+        keyframeForwardY = []
+        cameraSpread = CoverageMath.CameraSpread()
+        surfaceShares = CoverageMath.SurfaceShares()
         recordingStart = Date()
         autoStopMessage = nil
         renderer?.clear()
@@ -146,6 +162,9 @@ final class CaptureViewModel {
         guard phase == .recording else { return }
         keyframeCount += 1
         keyframePositions.append(e.position)
+        keyframeHeights.append(e.position.y)
+        keyframeForwardY.append(e.forward.y)
+        cameraSpread = CoverageMath.spread(heights: keyframeHeights, forwardY: keyframeForwardY)
         lookAtSum += e.lookAt
         lookAtCount += 1
         let center = lookAtSum / Float(lookAtCount)

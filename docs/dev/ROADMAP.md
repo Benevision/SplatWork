@@ -251,6 +251,8 @@ seam, and the soak test passes three times.
       each stop with one sentence on what happened and what to try.
 - [ ] **Capture guidance** (iPhone): per-frame blur score carried into training weights; a motion gate in Stereo
       mode; coverage feedback from the LiDAR mesh for rooms.
+      *2026-12-18: live coverage feedback built (Coverage overlay by viewing direction, height bar and hints,
+      summary on Capture saved; audit E1). Not yet field-tested; the blur weights and Stereo motion gate remain.*
 - [ ] **GTK parity** in this order: LiDAR depth from capture bundles, Easy mode, the preparation screen, then the
       rest of old phase 2.
 - [ ] First run: hardware check, model downloads with sizes and licences, **Try a sample**.

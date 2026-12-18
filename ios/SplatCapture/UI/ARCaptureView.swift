@@ -39,7 +39,7 @@ struct ARCaptureView: UIViewRepresentable {
 final class PointCloudRenderer {
     private let node = SCNNode()
     private var lastSnapshot: PointSnapshot?
-    private var style: OverlayStyle = .color
+    private var style: OverlayStyle = .coverage
     private var pointSize: Float = 3
     private var visible = true
 
@@ -94,6 +94,20 @@ final class PointCloudRenderer {
             material.diffuse.contents = UIColor.white
         case .highlight:
             material.diffuse.contents = UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 0.85)
+        case .coverage:
+            var colors = Data(count: snapshot.count * 12)
+            colors.withUnsafeMutableBytes { raw in
+                let c = raw.bindMemory(to: Float.self)
+                for (i, d) in snapshot.directions.prefix(snapshot.count).enumerated() {
+                    let rgb = CoverageMath.color(directions: Int(d))
+                    c[i * 3] = rgb.x; c[i * 3 + 1] = rgb.y; c[i * 3 + 2] = rgb.z
+                }
+            }
+            sources.append(SCNGeometrySource(
+                data: colors, semantic: .color, vectorCount: snapshot.count,
+                usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
+                dataOffset: 0, dataStride: 12))
+            material.diffuse.contents = UIColor.white
         }
         let geometry = SCNGeometry(sources: sources, elements: [element])
         geometry.materials = [material]

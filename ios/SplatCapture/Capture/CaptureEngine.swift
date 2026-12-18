@@ -75,6 +75,8 @@ struct LiveStats: Sendable {
 struct KeyframeEvent: Sendable {
     var position: SIMD3<Float>
     var lookAt: SIMD3<Float>
+    /// Unit view direction (world, y up).
+    var forward: SIMD3<Float>
 }
 
 /// Owns the ARSession, runs keyframe selection on the AR delegate queue and hands
@@ -395,7 +397,7 @@ final class CaptureEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private func emitKeyframe(transform: simd_float4x4) {
         let p = transform.position
         let look = p + transform.forward * (centerDepth ?? 1.5)
-        onKeyframe?(KeyframeEvent(position: p, lookAt: look))
+        onKeyframe?(KeyframeEvent(position: p, lookAt: look, forward: transform.forward))
     }
 
     private func sendAutoStop(_ reason: String) {

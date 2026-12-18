@@ -72,3 +72,75 @@ struct MiniMapView: View {
         .accessibilityLabel("Mini map showing \(keyframes.count) keyframes and orbit coverage")
     }
 }
+
+/// Vertical bar of the heights the keyframes were taken from (middle 90 %), with the phone's current height.
+/// Orange while the range is under `CoverageMath.minHeightSpan`: views from heights outside it will not hold up.
+struct HeightBandView: View {
+    let spread: CoverageMath.CameraSpread
+    let current: Float
+
+    var body: some View {
+        let short = spread.heightSpan < CoverageMath.minHeightSpan
+        let fewUp = spread.lookingUp < CoverageMath.minLookingUp
+        VStack(spacing: 4) {
+            Canvas { ctx, size in
+                guard spread.keyframes > 0 else { return }
+                // A window of at least 2 m around everything drawn, so the bar's length reads as metres.
+                var lo = min(spread.low, current), hi = max(spread.high, current)
+                let pad = max(0.2, (2 - (hi - lo)) / 2)
+                lo -= pad; hi += pad
+                func y(_ h: Float) -> CGFloat { size.height * CGFloat(1 - (h - lo) / (hi - lo)) }
+                let x = size.width / 2
+                var track = Path()
+                track.move(to: CGPoint(x: x, y: 2)); track.addLine(to: CGPoint(x: x, y: size.height - 2))
+                ctx.stroke(track, with: .color(.white.opacity(0.18)), style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                var band = Path()
+                band.move(to: CGPoint(x: x, y: y(spread.high))); band.addLine(to: CGPoint(x: x, y: y(spread.low)))
+                ctx.stroke(band, with: .color(short ? .orange : .green), style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                var tick = Path()
+                tick.move(to: CGPoint(x: x - 10, y: y(current))); tick.addLine(to: CGPoint(x: x + 10, y: y(current)))
+                ctx.stroke(tick, with: .color(.white), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+            }
+            Text(String(format: "%.1f m", spread.heightSpan))
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(short ? .orange : .white)
+            Label("\(Int((spread.lookingUp * 100).rounded())) %", systemImage: "arrow.up")
+                .labelStyle(.titleAndIcon)
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(fewUp && spread.keyframes >= CoverageMath.hintAfterKeyframes ? .orange : .white)
+        }
+        .padding(.vertical, 8)
+        .frame(width: 52)
+        .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.15)))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(String(format: "Filmed from a %.1f metre height range; %d percent of photos look upward",
+                                   spread.heightSpan, Int((spread.lookingUp * 100).rounded())))
+    }
+}
+
+/// Key for the Coverage overlay colours, with the share of the point cloud in each.
+struct CoverageLegend: View {
+    let shares: CoverageMath.SurfaceShares
+
+    var body: some View {
+        HStack(spacing: 10) {
+            item(.single, "1 direction", shares.single)
+            item(.few, "2–3", shares.few)
+            item(.good, "4+", shares.good)
+        }
+        .font(.caption2.monospacedDigit().weight(.semibold))
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.black.opacity(0.45), in: Capsule())
+        .accessibilityElement(children: .combine)
+    }
+
+    private func item(_ level: CoverageMath.Level, _ text: String, _ share: Float) -> some View {
+        let n = level == .single ? 1 : (level == .few ? 2 : CoverageMath.goodDirections)
+        let c = CoverageMath.color(directions: n)
+        return HStack(spacing: 4) {
+            Circle().fill(Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))).frame(width: 8, height: 8)
+            Text("\(text) \(Int((share * 100).rounded())) %")
+        }
+    }
+}

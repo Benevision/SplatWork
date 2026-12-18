@@ -6,6 +6,8 @@ import simd
 struct PointSnapshot: Sendable {
     let positions: Data
     let colors: Data
+    /// Per point: from how many distinct directions it has been seen (UInt8, see `CoverageMath`).
+    let directions: Data
     let count: Int
 }
 
@@ -21,6 +23,8 @@ final class PointFusion {
     /// xyz sums + count in w.
     private var sums: [SIMD4<Float>] = []
     private var colorSums: [SIMD3<Float>] = []
+    /// Per voxel: a bit per direction it was seen from (`CoverageMath.directionBit`).
+    private var views: [UInt32] = []
 
     var count: Int { sums.count }
 
@@ -49,6 +53,7 @@ final class PointFusion {
         if sums.count >= maxVoxels { coarsen() }
         let inv = 1 / voxel
         let full = sums.count >= maxVoxels
+        let camera = cameraToWorld.position
 
         for v in 0..<depth.height {
             for u in 0..<depth.width {
@@ -65,8 +70,10 @@ final class PointFusion {
                 let iz = Int64((pw.z * inv).rounded(.down))
                 let key = Self.key(ix, iy, iz)
                 let rgb = sampler.rgb(x: Int(px * cxs), y: Int(py * cys))
+                let seen = CoverageMath.directionBit(camera - SIMD3(pw.x, pw.y, pw.z))
                 if let slot = index[key] {
                     let s = Int(slot)
+                    views[s] |= seen
                     // Cap per-voxel weight so late observations can still refine colour a bit.
                     if sums[s].w < 64 {
                         sums[s] += SIMD4(pw.x, pw.y, pw.z, 1)
@@ -76,6 +83,7 @@ final class PointFusion {
                     index[key] = Int32(sums.count)
                     sums.append(SIMD4(pw.x, pw.y, pw.z, 1))
                     colorSums.append(rgb)
+                    views.append(seen)
                 }
             }
         }
@@ -87,18 +95,20 @@ final class PointFusion {
         let inv = 1 / voxel
         var newIndex: [Int64: Int32] = [:]
         newIndex.reserveCapacity(sums.count / 4)
-        var newSums: [SIMD4<Float>] = [], newColors: [SIMD3<Float>] = []
+        var newSums: [SIMD4<Float>] = [], newColors: [SIMD3<Float>] = [], newViews: [UInt32] = []
         newSums.reserveCapacity(sums.count / 4); newColors.reserveCapacity(sums.count / 4)
+        newViews.reserveCapacity(sums.count / 4)
         for (k, s) in sums.enumerated() {
             let c = SIMD3(s.x, s.y, s.z) / max(s.w, 1)
             let key = Self.key(Int64((c.x * inv).rounded(.down)), Int64((c.y * inv).rounded(.down)), Int64((c.z * inv).rounded(.down)))
             if let slot = newIndex[key] {
-                newSums[Int(slot)] += s; newColors[Int(slot)] += colorSums[k]
+                newSums[Int(slot)] += s; newColors[Int(slot)] += colorSums[k]; newViews[Int(slot)] |= views[k]
             } else {
                 newIndex[key] = Int32(newSums.count); newSums.append(s); newColors.append(colorSums[k])
+                newViews.append(views[k])
             }
         }
-        index = newIndex; sums = newSums; colorSums = newColors
+        index = newIndex; sums = newSums; colorSums = newColors; views = newViews
     }
 
     private static func key(_ ix: Int64, _ iy: Int64, _ iz: Int64) -> Int64 {
@@ -112,10 +122,13 @@ final class PointFusion {
         let m = (n + stride - 1) / stride
         var pos = Data(count: m * 12)
         var col = Data(count: m * 12)
+        var dirs = Data(count: m)
         pos.withUnsafeMutableBytes { pr in
             col.withUnsafeMutableBytes { cr in
+              dirs.withUnsafeMutableBytes { dr in
                 let p = pr.bindMemory(to: Float.self)
                 let c = cr.bindMemory(to: Float.self)
+                let d = dr.bindMemory(to: UInt8.self)
                 var j = 0
                 var i = 0
                 while i < n && j < m {
@@ -123,12 +136,14 @@ final class PointFusion {
                     p[j * 3] = s.x / w; p[j * 3 + 1] = s.y / w; p[j * 3 + 2] = s.z / w
                     let cc = colorSums[i] / (w * 255)
                     c[j * 3] = cc.x; c[j * 3 + 1] = cc.y; c[j * 3 + 2] = cc.z
+                    d[j] = UInt8(views[i].nonzeroBitCount)
                     j += 1
                     i += stride
                 }
+              }
             }
         }
-        return PointSnapshot(positions: pos, colors: col, count: m)
+        return PointSnapshot(positions: pos, colors: col, directions: dirs, count: m)
     }
 
     /// Writes `binary_little_endian` PLY: x y z float, red green blue uchar.
