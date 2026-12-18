@@ -1,13 +1,12 @@
 """Dense points (splatprep/dense.py): depth-map fusion, COLMAP MVS orchestration (fake colmap), request wiring."""
 import json
 import os
-import stat
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from fake_tools import fake_program
 from splatprep import dense
 from splatprep.colmap_model import read_binary_model
 from splatprep.errors import RequestError
@@ -233,7 +232,7 @@ def test_fit_inverse_depth_recovers_scale():
     assert abs(a - 0.5) < 0.02 and abs(b - 0.02) < 0.01 and err < 0.01
 
 
-FAKE_COLMAP = r'''#!{python}
+FAKE_COLMAP = r'''
 import json, os, struct, sys
 from pathlib import Path
 args = sys.argv[1:]
@@ -266,9 +265,9 @@ elif args[0] == "stereo_fusion":
 
 
 def test_mvs_orchestration_with_fake_colmap(synth_small, tmp_path, monkeypatch):
-    exe = tmp_path / "colmap"
-    exe.write_text(FAKE_COLMAP.replace("{python}", sys.executable))
-    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    script = tmp_path / "fake_mvs.py"
+    script.write_text(FAKE_COLMAP)
+    exe = fake_program(tmp_path / "bin", "colmap", script)
     log = tmp_path / "calls.jsonl"
     monkeypatch.setenv("SPLATPREP_COLMAP", str(exe))
     monkeypatch.setenv("FAKE_COLMAP_LOG", str(log))

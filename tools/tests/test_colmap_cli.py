@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from fake_tools import fake_program
 from splatprep import mapper as mapper_mod
 from splatprep.runner import run_request
 
@@ -18,13 +19,7 @@ TOOLS = TESTS.parent
 
 @pytest.fixture
 def fake_colmap(tmp_path, monkeypatch, synth_small):
-    script = tmp_path / "bin" / ("colmap.cmd" if sys.platform == "win32" else "colmap")
-    script.parent.mkdir()
-    if sys.platform == "win32":
-        script.write_text(f'@set "PYTHONPATH={TOOLS}"\r\n@"{sys.executable}" "{TESTS / "fake_colmap.py"}" %*\r\n')
-    else:
-        script.write_text(f'#!/bin/sh\nPYTHONPATH="{TOOLS}" exec "{sys.executable}" "{TESTS / "fake_colmap.py"}" "$@"\n')
-        script.chmod(0o755)
+    script = fake_program(tmp_path / "bin", "colmap", TESTS / "fake_colmap.py", str(TOOLS))
     log = tmp_path / "colmap_calls.jsonl"
     monkeypatch.setenv("SPLATPREP_COLMAP", str(script))
     monkeypatch.setenv("SPLATPREP_GLOMAP", str(tmp_path / "missing_glomap"))
