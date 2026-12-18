@@ -41,7 +41,7 @@ from .backends.base import SFM_STAGES, SfMContext
 from .device import peak_gpu_mb, peak_rss_mb, select_device
 from .errors import RequestError, SplatPrepError
 from .export import export_dataset
-from .geometry import robust_umeyama
+from .geometry import Sim3, robust_umeyama
 from .images import list_images
 from .models import get_backend
 from .priors import load_priors, match_priors
@@ -126,7 +126,8 @@ def run_request(request: dict, workdir: Path, progress: Optional[ProgressFn] = N
 # ---------------------------------------------------------------------------
 
 
-def align_to_priors(rec, priors: dict) -> Optional[dict]:
+def align_to_priors(rec, priors: dict, fit: bool = True) -> Optional[dict]:
+    """Move ``rec`` into the priors' frame. ``fit=False``: it is there already, only measure the distance."""
     names = [im.name for im in rec.images.values() if im.name in priors]
     if len(names) < 3:
         return None
@@ -135,8 +136,11 @@ def align_to_priors(rec, priors: dict) -> Optional[dict]:
     dst = np.stack([priors[n].c2w[:3, 3] for n in names])
     if np.linalg.matrix_rank(src - src.mean(0), tol=1e-6) < 1:
         return None
-    T, inl = robust_umeyama(src, dst)
-    rec.transform(T)
+    if fit:
+        T, inl = robust_umeyama(src, dst)
+        rec.transform(T)
+    else:
+        T, inl = Sim3.identity(), np.ones(len(names), bool)
     res = np.linalg.norm(np.stack([by_name[n].center() for n in names]) - dst, axis=1)
     return {**T.to_json(), "numCorrespondences": len(names), "inliers": int(inl.sum()), "rmse": float(np.sqrt(np.mean(res[inl] ** 2)))}
 
@@ -253,7 +257,8 @@ def run_sfm(req: dict, workdir: Path, progress: ProgressFn) -> dict:
         result.matching.save(out_dir / "matches.npz")
     if priors:
         sp.update("alignment", 0.1, "aligning to prior poses (Sim3)")
-        stats["priorAlignment"] = align_to_priors(rec, priors)
+        # refined capture poses never left the capture's frame; a fit could only tilt or rescale them
+        stats["priorAlignment"] = align_to_priors(rec, priors, fit=stats.get("mapper") != "prior-refine")
         stats["numPriors"] = len(priors)
     if req.get("cameraGroups") and req.get("clipTravel"):
         # home video: a clip glued onto another clip's geometry is left out (vhs.check_clips)

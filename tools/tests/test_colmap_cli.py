@@ -79,9 +79,10 @@ def test_colmap_sift_with_priors_uses_pair_list(fake_colmap, tmp_path, synth_sma
     assert stats["status"] == "ok" and stats["priorAlignment"]["rmse"] < 1e-6
     calls = _calls(fake_colmap)
     assert any(c[0] == "matches_importer" for c in calls)
-    # known poses are refined, not re-solved: triangulate + bundle-adjust, no mapper
+    # known poses are refined, not re-solved: triangulate twice, adjust with pose_ba (not COLMAP), no mapper
     assert stats["mapper"] == "prior-refine" and not any(c[0] == "mapper" for c in calls)
-    assert sum(c[0] == "bundle_adjuster" for c in calls) == 2
+    assert sum(c[0] == "point_triangulator" and "-h" not in c for c in calls) == 2
+    assert not any(c[0] == "bundle_adjuster" for c in calls)
     assert stats["priorRefine"]["accepted"] and stats["priorRefine"]["medianRotationChangeDeg"] < 1e-3
 
 

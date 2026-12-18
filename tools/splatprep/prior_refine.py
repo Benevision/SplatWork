@@ -6,13 +6,17 @@ knows. This module keeps the ARKit poses and intrinsics as the starting point:
 
 1. pairs: frames that look at the same place (look-at points close, view axes < 60° apart) plus a short
    sequential window — the revisits are what pin down drift;
-2. ``point_triangulator`` with the prior poses (no mapper, nothing to register or fail);
-3. ``bundle_adjuster`` refining poses only (intrinsics stay ARKit's per-frame values), then triangulate and
-   adjust once more with the corrected poses;
-4. sanity: if the corrections look implausible, keep the prior poses.
+2. ``pose_ba.align_to_matches``: poses corrected from the photo matches alone, which undoes the jumps ARKit makes
+   when it relocalises (triangulating from the recorded poses would throw away the matches that show them);
+3. ``point_triangulator`` with those poses (no mapper, nothing to register or fail);
+4. ``pose_ba.adjust`` refining poses and points with the intrinsics fixed (they stay ARKit's per-frame values):
+   robust to wrong matches, weakly held to each recorded pose and firmly to the recorded motion between
+   neighbouring frames. Then triangulate and adjust once more with the corrected poses. COLMAP's own
+   ``bundle_adjuster`` forgets the recorded poses, and moved cameras up to 27 cm when a tenth of the
+   matches changed (ROADMAP Q6);
+5. sanity: if the corrections look implausible, keep the prior poses and say which check failed.
 
-The caller Sim3-aligns the result back to the priors (runner.align_to_priors), so scale and gravity are
-the capture's.
+The result stays in the capture's frame, with its scale and gravity; the caller must not fit it to the priors again.
 """
 
 from __future__ import annotations
@@ -34,8 +38,8 @@ MIN_PRIOR_COVERAGE = 0.9
 #: Corrections larger than this (median) mean the priors and the images disagree badly: keep the priors.
 MAX_MEDIAN_ROT_DEG = 3.0
 MAX_MEDIAN_POS_FRACTION = 0.05   # of the camera extent
-#: A frame keeps its prior pose unless it sees at least this many triangulated points (and 10 % of the median):
-#: with too little evidence the adjustment can swing it freely (a bedroom frame with 8 points rotated 13.7°).
+#: A frame with fewer triangulated points than this (or 10 % of the median) is reported as weak: its correction comes
+#: mostly from its neighbours, through the recorded motion between them.
 MIN_FRAME_OBSERVATIONS = 60
 
 Pair = Tuple[int, int]
@@ -152,6 +156,35 @@ def write_prior_model(db: Path, priors: dict, out: Path) -> int:
     return n
 
 
+def pair_matches(db: Path, names: Sequence[str]):
+    """Verified matches of the database for ``pose_ba.align_to_matches``: (intrinsics (N, 4), [(i, j, uv, uv)])."""
+    from .colmap_model import Camera
+
+    index = {n: k for k, n in enumerate(names)}
+    models = {0: "SIMPLE_PINHOLE", 1: "PINHOLE", 2: "SIMPLE_RADIAL", 3: "RADIAL", 4: "OPENCV"}
+    con = sqlite3.connect(str(db))
+    try:
+        cams = {c: Camera(c, models.get(m, "PINHOLE"), w, h, np.frombuffer(p, np.float64)).pinhole()
+                for c, m, w, h, p in con.execute("SELECT camera_id, model, width, height, params FROM cameras")}
+        rows = [(i, index[n], c) for i, n, c in con.execute("SELECT image_id, name, camera_id FROM images") if n in index]
+        frame = {i: k for i, k, _ in rows}
+        K = np.ones((len(names), 4))
+        for _, k, c in rows:
+            K[k] = cams[c]
+        kp = {i: np.frombuffer(b, np.float32).reshape(r, c)[:, :2]
+              for i, r, c, b in con.execute("SELECT image_id, rows, cols, data FROM keypoints WHERE rows > 0")}
+        pairs = []
+        for pid, r, c, b in con.execute("SELECT pair_id, rows, cols, data FROM two_view_geometries WHERE rows > 0"):
+            j = pid % 2147483647
+            i = (pid - j) // 2147483647
+            if i in frame and j in frame and i in kp and j in kp:
+                m = np.frombuffer(b, np.uint32).reshape(r, c)
+                pairs.append((frame[i], frame[j], kp[i][m[:, 0]], kp[j][m[:, 1]]))
+    finally:
+        con.close()
+    return K, pairs
+
+
 def _largest(root: Path) -> Path:
     ms = find_models(root)
     if not ms:
@@ -163,110 +196,106 @@ def _rot_deg(Ra: np.ndarray, Rb: np.ndarray) -> float:
     return math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(Ra.T @ Rb) - 1) / 2))))
 
 
-_PYCOLMAP_REFINE = r"""
-import sys, pathlib, pycolmap
-db, img, src, tri, ba, rnd = sys.argv[1:7]
-rec = pycolmap.Reconstruction(src)
-rec = pycolmap.triangulate_points(rec, db, img, tri, clear_points=True, refine_intrinsics=False)
-o = pycolmap.BundleAdjustmentOptions()
-o.refine_focal_length = False
-o.refine_principal_point = False
-o.refine_extra_params = False
-pycolmap.bundle_adjustment(rec, o)
-pathlib.Path(ba).mkdir(parents=True, exist_ok=True)
-rec.write(ba)
-print(f"round {rnd}: {rec.num_reg_images()} images, {rec.num_points3D()} points")
+_PYCOLMAP_TRIANGULATE = r"""
+import sys, pycolmap
+db, img, src, tri = sys.argv[1:5]
+rec = pycolmap.triangulate_points(pycolmap.Reconstruction(src), db, img, tri, clear_points=True, refine_intrinsics=False)
+print(f"{rec.num_reg_images()} images, {rec.num_points3D()} points")
 """
 
 
-def _round_pycolmap(db: Path, image_dir: Path, src: Path, tri: Path, ba: Path, rnd: int, log_path) -> Path:
-    """One triangulate + pose-BA round with pycolmap in a child interpreter (its libomp never meets torch's)."""
-    import sys
+def _triangulate(colmap: Optional[str], db: Path, image_dir: Path, src: Path, tri: Path, log_path) -> None:
+    """Triangulate the verified matches with the poses in ``src``. Without a COLMAP CLI: pycolmap in a child
+    interpreter (its libomp never meets torch's)."""
+    if colmap is None:
+        import sys
 
-    run_logged([sys.executable, "-c", _PYCOLMAP_REFINE, str(db), str(image_dir), str(src), str(tri), str(ba), str(rnd)],
-               log_path, None)
-    return ba
+        run_logged([sys.executable, "-c", _PYCOLMAP_TRIANGULATE, str(db), str(image_dir), str(src), str(tri)], log_path, None)
+        return
+    run_logged([colmap, "point_triangulator", "--database_path", db, "--image_path", image_dir,
+                "--input_path", src, "--output_path", tri, "--Mapper.ba_refine_focal_length", "0",
+                "--Mapper.ba_refine_principal_point", "0", "--Mapper.ba_refine_extra_params", "0"], log_path, None)
 
 
 def refine_poses(colmap: Optional[str], db: Path, image_dir: Path, priors: dict, work: Path,
                  log_path: Optional[Path], progress: Callable[[float, str], None]) -> Tuple[Reconstruction, dict]:
-    """Triangulate with the prior poses, then bundle-adjust poses (twice). Returns (reconstruction, info).
+    """Triangulate with the prior poses, then adjust poses held to the priors (twice). Returns (reconstruction, info).
     ``colmap``: the COLMAP executable, or None to use pycolmap (Linux worker: no COLMAP CLI)."""
-    fixed_intr = ["--BundleAdjustment.refine_focal_length", "0", "--BundleAdjustment.refine_principal_point", "0",
-                  "--BundleAdjustment.refine_extra_params", "0"]
-    tri_intr = ["--Mapper.ba_refine_focal_length", "0", "--Mapper.ba_refine_principal_point", "0",
-                "--Mapper.ba_refine_extra_params", "0"]
-    prior_dir = work / "prior_model"
-    shutil.rmtree(prior_dir, ignore_errors=True)
-    n = write_prior_model(db, priors, prior_dir)
-    src = prior_dir
-    for rnd in (1, 2):
-        tri = work / f"tri{rnd}"
-        ba = work / f"ba{rnd}"
-        for d in (tri, ba):
+    from types import SimpleNamespace
+
+    from .pose_ba import adjust, align_to_matches, drop_bad_points
+
+    names = sorted(priors)
+    progress(0.02, "comparing the capture's poses with the photo matches")
+    K, pairs = pair_matches(db, names)
+    start, aligned = align_to_matches(names, priors, K, pairs)
+    current = {n: SimpleNamespace(c2w=m) for n, m in start.items()}
+
+    def triangulated(poses: dict, tag) -> Tuple[Reconstruction, int]:
+        model, tri = work / f"poses{tag}", work / f"tri{tag}"
+        for d in (model, tri):
             shutil.rmtree(d, ignore_errors=True)
-            d.mkdir(parents=True)
-        progress(0.1 + 0.4 * (rnd - 1), f"triangulating with {'prior' if rnd == 1 else 'refined'} poses")
-        if colmap is None:   # triangulate_points also writes the triangulation (before BA) into ``tri``
-            _round_pycolmap(db, image_dir, src, tri, ba, rnd, log_path)
-            src = _largest(ba)
-            continue
-        cmd = [colmap, "point_triangulator", "--database_path", db, "--image_path", image_dir,
-               "--input_path", src, "--output_path", tri] + tri_intr
-        if rnd > 1:
-            cmd += ["--clear_points", "1"]
-        run_logged(cmd, log_path, None)
+        tri.mkdir(parents=True)
+        n = write_prior_model(db, poses, model)
+        _triangulate(colmap, db, image_dir, model, tri, log_path)
+        return read_model(_largest(tri)), n
+
+    for rnd in (1, 2):
+        progress(0.1 + 0.4 * (rnd - 1), f"triangulating with {'matched' if rnd == 1 else 'refined'} poses")
+        rec, n = triangulated(current, rnd)
         progress(0.3 + 0.4 * (rnd - 1), "adjusting camera poses")
-        run_logged([colmap, "bundle_adjuster", "--input_path", _largest(tri), "--output_path", ba] + fixed_intr,
-                   log_path, None)
-        src = _largest(ba)
-    rec = read_model(src)
-    first = read_model(_largest(work / "tri1"))
+        ba = adjust(rec, priors)
+        if rnd == 1:
+            first_error = ba.get("medianErrorBefore")
+        current = {im.name: SimpleNamespace(c2w=im.c2w()) for im in rec.images.values()}
+    dropped = drop_bad_points(rec)
 
-    # How far did the poses move? (after a Sim3 back onto the priors, as the runner will do)
-    from .geometry import robust_umeyama
-
+    # How far did the poses move? Compared directly: the adjustment keeps the capture's frame and scale. (A Sim3 fit
+    # through the camera centres first is meaningless when the phone hardly moved: it reported 4° on a still capture.)
     by = rec.image_by_name()
     common = [nm for nm in by if nm in priors]
     src_c = np.stack([by[nm].center() for nm in common])
     dst_c = np.stack([priors[nm].c2w[:3, 3] for nm in common])
-    T, _ = robust_umeyama(src_c, dst_c)
-    rot = np.array([_rot_deg(T.R @ by[nm].c2w()[:3, :3], priors[nm].c2w[:3, :3]) for nm in common])
-    pos = np.linalg.norm(T.apply_points(src_c) - dst_c, axis=1)
+    rot = np.array([_rot_deg(by[nm].c2w()[:3, :3], priors[nm].c2w[:3, :3]) for nm in common])
+    pos = np.linalg.norm(src_c - dst_c, axis=1)
     extent = float(np.linalg.norm(dst_c - dst_c.mean(0), axis=1).max()) or 1.0
-    st_before, st_after = first.stats(), rec.stats()
+    last_error = ba.get("medianErrorAfter")      # medians: a few wrong matches decide the mean
     info = {"mode": "prior-refine", "numPriorImages": n, "numRegistered": len(rec.images),
             "medianRotationChangeDeg": round(float(np.median(rot)), 3),
             "p90RotationChangeDeg": round(float(np.percentile(rot, 90)), 3),
             "medianPositionChangeM": round(float(np.median(pos)), 4),
-            "reprojErrorBefore": st_before.get("meanReprojError"), "reprojErrorAfter": st_after.get("meanReprojError")}
-    ok = (np.median(rot) <= MAX_MEDIAN_ROT_DEG and np.median(pos) <= MAX_MEDIAN_POS_FRACTION * extent
-          and (st_after.get("meanReprojError") or 99) <= (st_before.get("meanReprojError") or 99) + 1e-6)
-    info["accepted"] = bool(ok)
-    if ok:
-        # Weakly supported frames: keep the prior pose (mapped into the refined frame with the inverse Sim3).
-        obs = {nm: int((by[nm].point3D_ids >= 0).sum()) for nm in common}
-        need = max(MIN_FRAME_OBSERVATIONS, 0.1 * float(np.median(list(obs.values()))))
-        kept = []
-        Rinv = T.R.T
-        for nm in common:
-            if obs[nm] < need:
-                pc = priors[nm].c2w
-                c2w = np.eye(4)
-                c2w[:3, :3] = Rinv @ pc[:3, :3]
-                c2w[:3, 3] = Rinv @ (pc[:3, 3] - T.t) / T.s
-                by[nm].set_c2w(c2w)
-                kept.append(nm)
-        info["keptPriorFrames"] = len(kept)
-        info["minFrameObservations"] = int(need)
-    if not ok:
-        info["note"] = "refinement looked implausible — kept the prior poses"
-        rec = first   # triangulated with the prior poses, which stay as they were
-    progress(1.0, (f"refined {len(rec.images) - info.get('keptPriorFrames', 0)} poses (kept the capture pose for "
-                   f"{info.get('keptPriorFrames', 0)} with too few matches): median {info['medianRotationChangeDeg']}°, "
-                   f"{info['medianPositionChangeM'] * 100:.1f} cm; reprojection "
-                   f"{(st_before.get('meanReprojError') or 0):.2f} → {(st_after.get('meanReprojError') or 0):.2f} px")
-             if ok else info["note"])
+            "p90PositionChangeM": round(float(np.percentile(pos, 90)), 4),
+            "maxPositionChangeM": round(float(pos.max()), 4),
+            "medianReprojErrorBefore": first_error, "medianReprojErrorAfter": last_error,
+            "iterations": ba["iterations"], "converged": ba["converged"], "droppedPoints": dropped,
+            "matchAlignment": aligned}
+    obs = ba["observations"]
+    need = max(MIN_FRAME_OBSERVATIONS, 0.1 * float(np.median(list(obs.values()))))
+    info["weakFrames"] = sum(1 for nm in common if obs.get(nm, 0) < need)
+    info["minFrameObservations"] = int(need)
+    far = np.argsort(-pos)[:10]
+    info["largestMoves"] = [{"image": common[k], "positionM": round(float(pos[k]), 4), "rotationDeg": round(float(rot[k]), 3),
+                             "observations": obs.get(common[k], 0)} for k in far]
+    if log_path:
+        with open(log_path, "a") as f:
+            f.write("pose changes (image, metres, degrees, matches):\n" + "".join(
+                f"  {nm} {pos[k]:.4f} {rot[k]:.3f} {obs.get(nm, 0)}\n" for k, nm in enumerate(common)))
+    why = []
+    if np.median(rot) > MAX_MEDIAN_ROT_DEG:
+        why.append(f"median rotation {np.median(rot):.1f}° is over {MAX_MEDIAN_ROT_DEG:g}°")
+    if np.median(pos) > MAX_MEDIAN_POS_FRACTION * extent:
+        why.append(f"median move {np.median(pos):.2f} is over {MAX_MEDIAN_POS_FRACTION * 100:g} % of the capture's extent")
+    if (last_error or 0) > (first_error or 0) + 1e-6:
+        why.append(f"median reprojection error rose from {first_error or 0:.2f} to {last_error or 0:.2f} px")
+    info["accepted"] = not why
+    if why:
+        info["note"] = "refinement rejected, kept the capture's poses: " + "; ".join(why)
+        rec, _ = triangulated(priors, "0")          # the prior poses, which stay as they were
+        progress(1.0, info["note"])
+        return rec, info
+    progress(1.0, f"refined {len(rec.images)} poses ({info['weakFrames']} with few matches follow their neighbours): "
+                  f"median {info['medianRotationChangeDeg']}°, {info['medianPositionChangeM'] * 100:.1f} cm; "
+                  f"median reprojection error {first_error or 0:.2f} → {last_error or 0:.2f} px")
     return rec, info
 
 

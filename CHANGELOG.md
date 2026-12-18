@@ -6,6 +6,14 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **Steadier camera positions for iPhone captures.** "Refine capture poses" now uses SplatWork's own solver instead of
+  COLMAP's bundle adjuster, which ignored the phone's recorded path and could throw single cameras up to 27 cm off. The
+  new one holds cameras to the recorded path, ignores wrong matches, lets photos with few matches follow their
+  neighbours, and still corrects stretches where the phone's tracking jumped. Measured on an ambulance capture:
+  cameras that move more than 5 cm when a tenth of the matches changes 59 → 6 of 431; ordinary held-out views
+  23.65 → 24.25 dB, low views 18.49 → 18.75 dB (about a tie). It takes 7–15 seconds longer. The Cameras stage now says
+  when refinement was rejected and why; it used to say "(refined)" regardless.
+
 - **SplatWork Capture shows which areas need more coverage during a LiDAR capture.** A splat holds up only near
   the heights and directions it was photographed from, and the captures checked in the 2026-12-17 audit came from
   a band about 1 m tall, with 88–95 % of photos looking level or down. Three additions:

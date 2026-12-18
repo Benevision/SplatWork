@@ -147,8 +147,10 @@ Each item is a known defect with evidence; fix, measure, tick.
 - [ ] **Remote solve differs from local** (Q5): one recipe on both sides (the Mac uses COLMAP SIFT locally but
       SIFT + LightGlue + pycolmap remotely); return the solve stats from the worker (`processing.py` reads a
       `stats` key that `run_request` never returns); show the alignment and refinement lines on the Mac.
-- [ ] **Pose refinement can move single frames 20–28 cm** (Q6): add the capture pose as a prior in the bundle
-      adjustment, or keep the capture pose for frames that move more than 3× the median; record per-frame moves.
+- [x] **Pose refinement can move single frames 20–28 cm** (Q6): own pose solver (`tools/splatprep/pose_ba.py`) held to
+      the recorded path, per-frame moves in `splatprep.log`, and the Mac says whether refinement was accepted.
+      *Done 2026-12-18, measured on the Mac with three iPhone captures (section 5 notes, "Q6"); not yet run on the
+      Linux worker.*
 - [ ] **Colour correction taking over** (Q7): reproduce on the van and drone sets with the benchmark; decide on
       one design (see milestone 3, appearance) instead of a fifth patch.
 - [ ] Held-out photos are folded into the last steps of training (they are never trained on today).
@@ -288,7 +290,7 @@ Update this table whenever an issue is touched. "Fixes so far" is there so the n
 | Q3 | Presets densify until near the end | Balanced 12 k of 15 k, Preview 4 k of 5 k; High measured better at 14 k of 30 k | — | Open |
 | Q4 | Resume restarts the optimiser (Mac); crash loses the run (Linux) | Adam moments zeroed on load; resume state written only on pause | — | Open |
 | Q5 | Remote and local solves differ | Different features and engines; stats and log lines dropped | — | Open |
-| Q6 | Pose refinement outliers | 17 of 431 cameras differ by 20–28 cm between two solves of one capture | PoseSanity | Open |
+| Q6 | Pose refinement outliers | 17 of 431 cameras differ by 20–28 cm between two solves of one capture. COLMAP's bundle adjuster ignores the recorded poses, so a tenth fewer matches moved cameras up to 27 cm | PoseSanity; 2026-12-18: own solver replaces COLMAP's adjuster | Fixed on the Mac (2026-12-18, notes below): at most 12 cm, 6 cameras over 5 cm instead of 59. Linux worker not measured |
 | Q7 | Colour correction absorbs scene colour | Drone held-out 14.9 → 9.3 dB; fired on both collapsed van blocks | 4 (off when exposure locked, opt-in, on by default, safeguard) | Open: needs one design. 2026-11-17: the safeguard fired on every Mac adaptive run because it ran on the step of an opacity reset (fixed: waits 500 steps). With the grid then staying on, ordinary held-out PSNR is about 1 dB lower on the van and 0.5 dB on the bedroom than with it off ([Q11_OFF_ANGLE.md](Q11_OFF_ANGLE.md)). 2026-11-18: the grid is on by default only on the Mac, and the Mac's locked-exposure rule does not cover it, so on SplatWork Capture data Metal trains with it while gsplat and Vulkan train with no correction; grid off gives +0.55 to +0.65 dB on low views and +0.4 to +0.6 dB on ordinary held-out views (van, bedroom). Done 2026-11-18 (Mac): the locked-exposure rule switches the grid off too (van 20.22 / 22.33 → 20.62 / 22.73, bedroom 20.05 / 20.90 → 20.67 / 21.58). Still open for captures with varying exposure |
 | Q8 | Block seams and per-block colour | Hard crop by centre; per-block grid mean; sky from one block | none; never measured | Open (milestone 5) |
 | Q9 | Camera solve fragility (video, fisheye, drone) | About 12 fix commits; drone places 904 of 1,225 photos | many | Partly solved; needs benchmark numbers |
@@ -408,6 +410,37 @@ against the 3.1 M run (25.0 against 25.9), so the dead splats are not the whole 
 under opacity 0.005 at the end. The gap between training and held-out views is 4.2 dB for MCMC. Next: find why
 gsplat Adaptive does not densify here, then repeat this pair; a Vulkan Adaptive run with the same 44 held-out
 photos would give the missing cross-trainer number.
+
+**Q6 pose refinement, 2026-12-18 (Mac, COLMAP 4.2.1 matches and triangulation).** Same solver database for old and new,
+15 % of the point tracks withheld from both, three runs each with a different further 10 % removed. "Error" is the
+distance of the withheld matches to their epipolar lines, cut off at 3 px (mean of the three runs); "spread" is how far
+a camera moves between runs after a best fit:
+
+| Capture | Phone poses | Old error | New error | Old spread p90 / max | New spread p90 / max | Cameras over 5 cm, old / new | Time old / new |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Ambulance, 431 photos | 1.670 px | 0.860 px | **0.825 px** | 9.3 / 26.6 cm | 1.2 / 11.9 cm | 59 / 6 | 13 / 20 s |
+| Room corner, 262 | 1.542 px | 0.774 px | **0.762 px** | 0.1 / 0.7 cm | 0.1 / 0.6 cm | 0 / 0 | 13 / 20 s |
+| Bedroom, 445 | 1.787 px | 0.713 px | **0.692 px** | 0.2 / 1.3 cm | 0.2 / 1.9 cm | 0 / 0 | 39 / 54 s |
+
+With identical input both solvers repeat exactly; the spread comes from which matches there are. The weighting of the
+first alignment step was chosen on these same withheld matches, so the error column flatters the new solver slightly.
+
+Training the ambulance (Metal, Balanced, MCMC, `novel_views.py sector --by low`: 43 lowest photos and every eighth photo
+held out, the same photos in every run):
+
+| Camera poses | Ordinary PSNR (49) | Ordinary SSIM | Low PSNR (43) | Low SSIM |
+|---|---:|---:|---:|---:|
+| Phone, not refined | 23.10 dB | 0.710 | 16.56 dB | 0.583 |
+| Old refinement, two runs | 23.68 / 23.62 dB | 0.724 / 0.726 | 18.44 / 18.54 dB | 0.617 / 0.613 |
+| New refinement | **24.25 dB** | **0.736** | 18.75 dB | 0.615 |
+
+Ordinary views gain 0.6 dB on average but only 0.2–0.3 dB at the median: photo 000384 alone gained 8.8 dB, because the
+old code had put it 17 cm off. Low views are a tie (21 and 27 of 43 better). Each photo is scored from its own refined
+pose, so the numbers judge poses and splat together. **The phone's tracking really does jump:** photos 388–396 were
+recorded 14 cm and 2° off. A first version of the solver held them there (withheld matches to other photos 15 px off, photo
+000392 5.9 dB worse) because triangulating from recorded poses discards the matches that show the jump.
+`align_to_matches` now runs first, on the matches themselves: 24 px with phone poses, 1 px old, 0.56 px new. Not measured:
+the Linux worker (pycolmap engine checked on a 25-photo capture only) and training on the other two captures.
 
 **Why gsplat Adaptive stays small (Issue Q12), 2026-11-20:** the installed gsplat decides whether opacities are
 reset. gsplat 1.5.3's `DefaultStrategy` tests `step % reset_every == 0 & step > 0`, which Python reads as a

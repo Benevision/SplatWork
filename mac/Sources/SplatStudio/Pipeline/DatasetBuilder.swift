@@ -271,6 +271,7 @@ enum DatasetBuilder {
                 }
             }()
             var solvedDense: JSONValue? = nil
+            var poseNote = ""          // what happened to the capture poses, kept with the checkpoint
             if refine {
                 // Refine with SfM, using the capture poses (and per-frame intrinsics) as priors: splatprep then
                 // triangulates with them and adjusts only the poses (prior_refine.py) instead of solving.
@@ -313,13 +314,15 @@ enum DatasetBuilder {
                     }
                     try ds.save()
                     solvedDense = sol.stats["dense"]
+                    poseNote = Self.refinementNote(sol.stats)
                 } else {
+                    poseNote = " (capture poses kept: only \(sol.poses.count) of \(frames.frames.count) photos placed)"
                     progress?(PipelineProgress(stage: "Camera solving", fraction: -1,
                         message: "SfM placed only \(sol.poses.count) of \(frames.frames.count) photos — keeping the capture's own (ARKit) camera poses"))
                 }
             }
             ds = try await DensePoints.apply(ds, o, solved: solvedDense, progress: denseP)
-            try cp.save(ds, as: .poses, fingerprint: fp[.poses]!, summary: "\(ds.manifest.cameras.count) cameras" + (refine ? " (refined)" : ""))
+            try cp.save(ds, as: .poses, fingerprint: fp[.poses]!, summary: "\(ds.manifest.cameras.count) cameras" + poseNote)
             return finish(ds, progress)
         case .colmap(let p, let images):
             var ds = try await importedAndMasked(0.85...0.97) {
@@ -432,6 +435,15 @@ enum DatasetBuilder {
         ds = try await DensePoints.apply(ds, o, solved: sol.stats["dense"], progress: denseP)
         try cp.save(ds, as: .poses, fingerprint: fp[.poses]!, summary: "\(ds.manifest.cameras.count) of \(frames.frames.count) frames placed")
         return finish(ds, progress)
+    }
+
+    /// What the solver did with the capture poses, for the Cameras checkpoint. splatprep reports `priorRefine` with
+    /// `accepted` and, when it kept the recorded poses, the reason in `note`.
+    static func refinementNote(_ stats: [String: JSONValue]) -> String {
+        guard let r = stats["priorRefine"]?.object, let accepted = r["accepted"]?.bool else {
+            return stats["mapper"]?.string.map { " (solved with \($0))" } ?? " (solver gave no refinement result)"
+        }
+        return accepted ? " (refined)" : " (\(r["note"]?.string ?? "refinement rejected, kept the capture's poses"))"
     }
 
     /// splatprep compares the solved cameras with the photos' GPS. When many are far off, the solve has folded or
