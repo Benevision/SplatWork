@@ -95,6 +95,10 @@ struct CaptureSettings: Codable, Sendable, Equatable {
     /// Coverage colours points by how many directions they were seen from (red 1, amber 2–3, green 4+).
     var overlayStyle: OverlayStyle = .coverage
     var overlayPointSize: Float = 3
+    /// Leave out dots that are behind a surface the camera sees now (live LiDAR depth).
+    var hideOccludedDots: Bool = true
+    /// Live 3D view of the model at the top of the screen (in place of the top-down map while there is LiDAR).
+    var showPreview3D: Bool = true
     var showMiniMap: Bool = true
     var haptics: Bool = true
 

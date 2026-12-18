@@ -236,6 +236,24 @@ final class TrainingSession {
         if let r = resume, let ck = r.checkpoint, let st = r.checkpointStep, FileManager.default.fileExists(atPath: project.appendingPathComponent(ck).path) {
             localResume = (project.appendingPathComponent(ck), st)      // used whenever the run trains whole on this Mac
         }
+        guard dataset.manifest.crop != nil || dataset.manifest.appliedCrop != nil else { launch(dataset, config: cfg, output: out, name: name); return }
+        state = .preparing("Cropping the photos")
+        let generation = runGeneration
+        task = Task { [weak self] in
+            let r = await Task.detached(priority: .userInitiated) { Result { try dataset.applyingCrop() } }.value
+            guard let self, self.runGeneration == generation else { return }
+            if Task.isCancelled { self.state = .cancelled; return }
+            switch r {
+            case .success(let ds):
+                self.dataset = ds
+                if self.app?.dataset?.root == ds.root { self.app?.dataset = ds; self.app?.updateCameraLines() }
+                self.launch(ds, config: cfg, output: out, name: name)
+            case .failure(let e): self.state = .failed(e.localizedDescription)
+            }
+        }
+    }
+
+    private func launch(_ dataset: PreparedDataset, config cfg: TrainingConfig, output out: URL, name: String) {
         switch placement {
         case .thisMac: startLocal(dataset: dataset, config: cfg, output: out)
         case .remote: startRemote(dataset: dataset, config: cfg, output: out, name: name)
@@ -279,11 +297,11 @@ final class TrainingSession {
                     await MainActor.run { self?.remoteMessage = "Continuing from the checkpoint at step \(step.formatted())." }
                 }
                 await MainActor.run { self?.state = .training; self?.present(t.makeScene()) }
-                let result = try t.run(previewEvery: preview, onStatus: { s in
+                let result = dataset.cropped(try t.run(previewEvery: preview, onStatus: { s in
                     Task { @MainActor in self?.update(s) }
                 }, onPreview: { scene in
                     Task { @MainActor in self?.present(scene, light: true) }
-                })
+                }))
                 saver.cancel(); _ = await saver.value
                 try PLYCodec.writeGaussians(result, to: output, up: dataset.upVectorSIMD)
                 let scene = SplatScene(cloud: result)
@@ -430,14 +448,14 @@ final class TrainingSession {
         let progress: @Sendable (JobStatus) -> Void = { js in pause?.jobUpdated(js.jobId, state: js.state); base(js) }
         task = Task { [weak self] in
             do {
-                let cloud = try await client.train(dataset: dataset, config: cfg, name: name, progress: progress,
+                let cloud = dataset.cropped(try await client.train(dataset: dataset, config: cfg, name: name, progress: progress,
                     uploadProgress: { f in Task { @MainActor in self?.state = .preparing("Uploading dataset \(Int(f * 100)) %") } },
                     onJobCreated: { jid, did in
                         pause?.add(job: jid, on: client)
                         PendingRemoteJob(workerId: id, baseURL: client.baseURL.absoluteString, jobId: jid, datasetId: did,
                                          name: name, output: output.path, startedAt: start).save()
                     },
-                    onOffline: self?.offlineNotice(host))
+                    onOffline: self?.offlineNotice(host)))
                 try PLYCodec.writeGaussians(cloud, to: output, up: dataset.upVectorSIMD)
                 try? FileManager.default.removeItem(at: PendingRemoteJob.file(for: output))
                 let scene = SplatScene(cloud: cloud)
@@ -508,7 +526,7 @@ final class TrainingSession {
                 self?.pauseControl = pause
                 pause.add(job: p.jobId, on: client)
                 let progress: @Sendable (JobStatus) -> Void = { js in pause.jobUpdated(js.jobId, state: js.state); base(js) }
-                let cloud = try await client.finishJob(p.jobId, progress: progress, onOffline: self?.offlineNotice(host))
+                let cloud = dataset.cropped(try await client.finishJob(p.jobId, progress: progress, onOffline: self?.offlineNotice(host)))
                 try PLYCodec.writeGaussians(cloud, to: output, up: dataset.upVectorSIMD)
                 try? FileManager.default.removeItem(at: PendingRemoteJob.file(for: output))
                 self?.finish(result: cloud, scene: SplatScene(cloud: cloud), output: output)
@@ -639,7 +657,7 @@ final class TrainingSession {
                 self?.retryAllowed = Dictionary(uniqueKeysWithValues: finalBlocks.map { b in
                     (b.index, Set(devices.filter { fits($0.id, b, finalBlocks) }.map(\.id)))
                 })
-                let cloud = try await scheduler.trainBlockParallel(dataset: dataset, config: cfg, blocks: blocks, name: name,
+                let trained = try await scheduler.trainBlockParallel(dataset: dataset, config: cfg, blocks: blocks, name: name,
                                                                    local: useLocal ? MetalTrainingRunner(pause: pause) : nil, clients: clients,
                                                                    fits: { fits($0, $1, finalBlocks) }, retryGate: gate, pause: pause,
                                                                    blockStore: store,
@@ -700,6 +718,7 @@ final class TrainingSession {
                         self.update(s)
                     }
                 }
+                let cloud = dataset.cropped(trained)
                 try PLYCodec.writeGaussians(cloud, to: output, up: dataset.upVectorSIMD)
                 if let store { try? FileManager.default.removeItem(at: store) }     // merged: the blocks aren't needed any more
                 self?.finish(result: cloud, scene: SplatScene(cloud: cloud), output: output)

@@ -52,6 +52,8 @@ final class SplatMTKView: MTKView {
         autoResizeDrawable = false
         preferredFramesPerSecond = NSScreen.main?.maximumFramesPerSecond ?? 120
         renderer?.onBeforeFrame = { [weak self] dt in self?.applyFlyKeys(dt) }
+        renderer?.overlay = { [weak self] cam, size in self?.model?.cropOverlay(cam, size) ?? [] }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
         addGestureRecognizer(NSMagnificationGestureRecognizer(target: self, action: #selector(onPinch(_:))))
         addGestureRecognizer(NSRotationGestureRecognizer(target: self, action: #selector(onRotate(_:))))
     }
@@ -64,11 +66,36 @@ final class SplatMTKView: MTKView {
     private func goal(_ f: (inout ViewerCamera) -> Void) { renderer?.mutateGoal(f) }
     private var vSign: Float { nav.invertVertical ? -1 : 1 }
 
+    // MARK: crop box
+
+    /// The box and the pointer's ray when a handle was grabbed.
+    private var cropDrag: (handle: CropHandle, box: CropRegion, ray: CropHandle.Ray)?
+
+    private var gizmo: CropGizmo? {
+        guard let model, model.viewer.cropEnabled, let box = model.viewer.crop, let cam = renderer?.camera else { return nil }
+        return CropGizmo(box: box, cam: cam, size: SIMD2(Float(bounds.width), Float(bounds.height)))
+    }
+    private func hover(_ h: CropHandle?) { if model?.cropHandle != h { model?.cropHandle = h } }
+
+    override func mouseMoved(with e: NSEvent) {
+        let p = viewPoint(e)
+        hover(gizmo?.handle(at: SIMD2(Float(p.x), Float(p.y))))
+    }
+    override func mouseExited(with e: NSEvent) { if cropDrag == nil { hover(nil) } }
+    override func mouseUp(with e: NSEvent) { cropDrag = nil }
+
     // MARK: mouse
 
     override func mouseDown(with e: NSEvent) {
         window?.makeFirstResponder(self)
         lastDrag = viewPoint(e)
+        let at = SIMD2(Float(lastDrag.x), Float(lastDrag.y))
+        cropDrag = nil
+        if let g = gizmo, let h = g.handle(at: at) {
+            hover(h)
+            cropDrag = (h, g.box, g.ray(at))
+            return
+        }
         if e.clickCount == 2 { focus(at: lastDrag); return }
         if tool == .select { model?.brushSelect(at: lastDrag, radius: brushRadius, viewSize: bounds.size, deselect: e.modifierFlags.contains(.option), beginStroke: true) }
     }
@@ -77,6 +104,11 @@ final class SplatMTKView: MTKView {
         let p = viewPoint(e)
         let dx = Float(p.x - lastDrag.x), dy = Float(p.y - lastDrag.y)
         lastDrag = p
+        if let d = cropDrag {
+            guard let now = gizmo?.ray(SIMD2(Float(p.x), Float(p.y))) else { return }
+            model?.viewer.crop = d.handle.drag(d.box, from: d.ray, to: now, slide: e.modifierFlags.contains(.option), snap: e.modifierFlags.contains(.shift))
+            return
+        }
         if tool == .select {
             model?.brushSelect(at: p, radius: brushRadius, viewSize: bounds.size, deselect: e.modifierFlags.contains(.option), beginStroke: false)
             return

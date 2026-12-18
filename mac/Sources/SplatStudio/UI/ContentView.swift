@@ -332,6 +332,14 @@ struct WelcomeView: View {
 struct ViewerHUD: View {
     let model: AppModel
     let tool: ViewerTool
+    private var cropHint: String {
+        switch model.cropHandle {
+        case .face(let i, _): "\(CropGizmo.names[i]) side: drag to resize, ⌥ to move the box"
+        case .ring(let i): "Turn about \(CropGizmo.names[i]): ⇧ for 15° steps"
+        case .centre: "Drag to move the box"
+        case nil: "Crop box: drag a handle, a circle or the centre"
+        }
+    }
     var body: some View {
         HStack(spacing: 10) {
             Text(String(format: "%.0f fps", model.stats.fps)).monospacedDigit()
@@ -340,7 +348,8 @@ struct ViewerHUD: View {
             Divider().frame(height: 12)
             Text("\(formatCount(model.stats.visible)) / \(formatCount(model.stats.total)) visible").monospacedDigit()
             if model.selectedCount > 0 { Divider().frame(height: 12); Text("\(formatCount(model.selectedCount)) selected").foregroundStyle(.orange) }
-            if tool == .select { Divider().frame(height: 12); Text("Brush: drag to select, ⌥ deselect, ⌫ delete").foregroundStyle(.secondary) }
+            if model.viewer.cropEnabled { Divider().frame(height: 12); Text(cropHint).foregroundStyle(.secondary) }
+            else if tool == .select { Divider().frame(height: 12); Text("Brush: drag to select, ⌥ deselect, ⌫ delete").foregroundStyle(.secondary) }
         }
         .font(.caption)
         .padding(.horizontal, 10).padding(.vertical, 5)
@@ -471,17 +480,12 @@ private struct RemoteWatchBanner: View {
     }
 }
 
-/// Redraws camera / crop-box lines when their viewer settings change (split out of `ContentView.body`, whose
+/// Redraws camera lines when their viewer settings change (split out of `ContentView.body`, whose
 /// modifier chain was too long for the compiler to type-check in time on older toolchains).
 private struct CameraLineUpdates: ViewModifier {
     let model: AppModel
     func body(content: Content) -> some View {
         content
             .onChange(of: model.viewer.showCameras) { model.updateCameraLines() }
-            .onChange(of: model.viewer.cropEnabled) { model.updateCameraLines() }
-            .onChange(of: model.viewer.showCropBox) { model.updateCameraLines() }
-            .onChange(of: model.viewer.cropMin) { model.updateCameraLines() }
-            .onChange(of: model.viewer.cropMax) { model.updateCameraLines() }
-            .onChange(of: model.viewer.cropRotation) { model.updateCameraLines() }
     }
 }

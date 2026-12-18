@@ -11,6 +11,10 @@ struct CaptureView: View {
     @State private var flash = false
     @State private var sendTarget: CaptureItem?
     @State private var makeTarget: CaptureItem?
+    @State private var photosTarget: CaptureItem?
+    /// Chosen in the Library: started once it has closed.
+    @State private var addAfterLibrary: CaptureAddition?
+    @State private var largePreview = false
 
     var body: some View {
         ZStack {
@@ -29,18 +33,25 @@ struct CaptureView: View {
 
             VStack(spacing: 10) {
                 topBar
-                if model.isRecording && settings.capture.showMiniMap {
+                if model.isRecording && (showsPreview3D || settings.capture.showMiniMap) {
                     HStack(alignment: .top, spacing: 8) {
-                        MiniMapView(keyframes: model.keyframePositions,
-                                    camera: model.stats.cameraPosition,
-                                    forward: model.stats.cameraForward,
-                                    center: model.lookAtCentroid,
-                                    sectors: model.orbitSectors)
-                            .frame(width: 130, height: 130)
-                        HeightBandView(spread: model.cameraSpread, current: model.stats.cameraPosition.y)
-                            .frame(height: 130)
-                        Spacer()
+                        if showsPreview3D {
+                            LivePreviewPanel(model: model, large: $largePreview)
+                        } else {
+                            MiniMapView(keyframes: model.keyframePositions,
+                                        camera: model.stats.cameraPosition,
+                                        forward: model.stats.cameraForward,
+                                        center: model.lookAtCentroid,
+                                        sectors: model.orbitSectors)
+                                .frame(width: 130, height: 130)
+                        }
+                        if settings.capture.showMiniMap {
+                            HeightBandView(spread: model.cameraSpread, current: model.stats.cameraPosition.y)
+                                .frame(height: showsPreview3D ? 180 : 130)
+                        }
+                        if !showsPreview3D { Spacer() }
                     }
+                    .animation(.spring(duration: 0.3), value: largePreview)
                     .transition(.scale(scale: 0.8, anchor: .topLeading).combined(with: .opacity))
                 }
                 if model.isRecording && showsCoverageOverlay {
@@ -57,7 +68,7 @@ struct CaptureView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
             }
-            if model.phase == .idle && stereoModel.phase == .idle {
+            if model.phase == .idle && stereoModel.phase == .idle && model.continuing == nil {
                 VStack { modePicker.padding(.top, 50); Spacer() }
             }
         }
@@ -87,12 +98,21 @@ struct CaptureView: View {
                 }
                 if stereoModel.phase == .recording { stereoModel.toggle(settings: settings.capture) }
             case .active:
-                if !showLibrary && !showSettings && makeTarget == nil { activate() }
+                if !showLibrary && !showSettings && makeTarget == nil && photosTarget == nil { activate() }
             default: break
             }
         }
-        .fullScreenCover(isPresented: $showLibrary, onDismiss: { activate() }) {
-            LibraryView()
+        .fullScreenCover(isPresented: $showLibrary, onDismiss: {
+            let next = addAfterLibrary
+            addAfterLibrary = nil
+            if case .photos(let item)? = next { addPhotos(item); return }
+            activate()
+            if case .scan(let item)? = next { addScan(item) }
+        }) {
+            LibraryView(onAdd: { addAfterLibrary = $0; showLibrary = false })
+        }
+        .fullScreenCover(item: $photosTarget, onDismiss: { activate() }) { item in
+            SurfacePhotosView(item: item, settings: settings.capture)
         }
         .sheet(isPresented: $showSettings, onDismiss: { activate() }) {
             SettingsView()
@@ -128,6 +148,15 @@ struct CaptureView: View {
                                          model.showFinished = false
                                          openLibrary()
                                      },
+                                     onAdd: { photos in
+                                         model.showFinished = false
+                                         Task {
+                                             await library.reload()
+                                             try? await Task.sleep(for: .milliseconds(500))
+                                             guard let item = library.item(at: summary.url) else { return }
+                                             if photos { addPhotos(item) } else { addScan(item) }
+                                         }
+                                     },
                                      onDiscard: { model.discardLastCapture() })
                     .presentationDetents([.medium, .large])
             }
@@ -152,7 +181,27 @@ struct CaptureView: View {
         }
     }
 
+    /// The next recording adds to this capture.
+    private func addScan(_ item: CaptureItem) {
+        settings.capture.kind = .lidar
+        model.startSession(settings: settings.capture)
+        model.beginContinuing(item.url, name: item.name, settings: settings.capture)
+    }
+
+    private func addPhotos(_ item: CaptureItem) {
+        // ARKit and the ultra-wide photo camera can't run together
+        model.cancelContinuing()
+        model.pauseSession()
+        stereoModel.stop()
+        photosTarget = item
+    }
+
+    private var showsPreview3D: Bool {
+        settings.capture.showPreview3D && settings.capture.buildPointCloud && settings.capture.recordDepth && model.stats.hasDepth
+    }
+
     private func openLibrary() {
+        model.cancelContinuing()
         model.pauseSession()
         stereoModel.stop()
         showLibrary = true
@@ -265,6 +314,12 @@ struct CaptureView: View {
                 .foregroundStyle(.white)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .id(hint)
+        } else if model.phase == .idle, let c = model.continuing {
+            Text("Adding to “\(c.name)”. Press record, then film from further back, or wherever it needs more.")
+                .font(.footnote).multilineTextAlignment(.center)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(.white.opacity(0.9))
         } else if !model.isRecording && model.phase == .idle {
             Text("Press record, then walk slowly around your subject.")
                 .font(.footnote)
@@ -289,6 +344,13 @@ struct CaptureView: View {
                 .padding(.horizontal, 16).padding(.vertical, 8)
                 .background(.ultraThinMaterial, in: Capsule())
             }
+            if model.phase == .idle, model.continuing != nil {
+                Button("Cancel adding") { model.cancelContinuing() }
+                    .font(.footnote.weight(.semibold))
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .buttonStyle(.plain)
+            }
             HStack {
                 HStack {
                     circleButton("square.stack.3d.up", label: "Library") { openLibrary() }
@@ -300,6 +362,8 @@ struct CaptureView: View {
                 RecordButton(phase: model.phase) {
                     if model.isRecording { model.stopRecording() } else { model.startRecording(settings: settings.capture) }
                 }
+                .disabled(waitingForPlace)
+                .opacity(waitingForPlace ? 0.4 : 1)
                 HStack(spacing: 10) {
                     Spacer()
                     circleButton("gearshape", label: "Settings") { showSettings = true }
@@ -310,6 +374,9 @@ struct CaptureView: View {
             }
         }
     }
+
+    /// Adding to a saved capture: recording starts once the phone knows where it is.
+    private var waitingForPlace: Bool { model.phase == .idle && model.continuing != nil && model.stats.findingPlace }
 
     private func stat(_ value: String, _ label: String) -> some View {
         VStack(spacing: 0) {
@@ -363,6 +430,8 @@ struct CaptureFinishedSheet: View {
     let onSend: () -> Void
     let onMakeSplat: () -> Void
     let onLibrary: () -> Void
+    /// true = ultra-wide photos, false = more LiDAR scanning.
+    let onAdd: (Bool) -> Void
     let onDiscard: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDiscard = false
@@ -375,7 +444,7 @@ struct CaptureFinishedSheet: View {
                 }
                 Section {
                     LabeledContent("Name", value: summary.name)
-                    LabeledContent("Keyframes", value: "\(summary.frameCount)")
+                    LabeledContent("Keyframes", value: summary.added.map { "\(summary.frameCount) (\($0) added)" } ?? "\(summary.frameCount)")
                     LabeledContent("Size", value: summary.bytes.formattedBytes)
                     LabeledContent("Duration", value: Duration.seconds(summary.duration).formatted(.time(pattern: .minuteSecond)))
                     if summary.pointCount > 0 {
@@ -392,7 +461,22 @@ struct CaptureFinishedSheet: View {
                     Button { onMakeSplat() } label: { Label("Make splat", systemImage: "sparkles") }
                     Button { onSend() } label: { Label("Send to Mac", systemImage: "desktopcomputer.and.arrow.down") }
                     Button { onLibrary() } label: { Label("Open Library", systemImage: "square.stack.3d.up") }
-                    Button(role: .destructive) { confirmDiscard = true } label: { Label("Discard Capture", systemImage: "trash") }
+                }
+                Section {
+                    Button { onAdd(false) } label: { Label("Continue LiDAR scan", systemImage: "plus.viewfinder") }
+                    if SurfacePhotoCamera.isSupported {
+                        Button { onAdd(true) } label: { Label("Add ultra-wide photos", systemImage: "camera.macro") }
+                    }
+                } header: {
+                    Text("Add to this capture")
+                } footer: {
+                    Text("Surfaces come out cleaner when they were also filmed from further back, with more of them in each photo. "
+                         + "Continue the scan from a few steps away, or take some ultra-wide photos.")
+                }
+                Section {
+                    Button(role: .destructive) { confirmDiscard = true } label: {
+                        Label(summary.added == nil ? "Discard Capture" : "Remove Added Keyframes", systemImage: "trash")
+                    }
                 }
             }
             .navigationTitle("Capture saved")
@@ -400,9 +484,10 @@ struct CaptureFinishedSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
-            .confirmationDialog("Discard this capture? This deletes it from the iPhone.",
+            .confirmationDialog(summary.added.map { "Remove the \($0) keyframes you just added? The capture goes back to how it was." }
+                                    ?? "Discard this capture? This deletes it from the iPhone.",
                                 isPresented: $confirmDiscard, titleVisibility: .visible) {
-                Button("Discard", role: .destructive) { onDiscard() }
+                Button(summary.added == nil ? "Discard" : "Remove", role: .destructive) { onDiscard() }
             }
         }
     }

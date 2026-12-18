@@ -64,6 +64,57 @@ enum CoverageMath {
         return SurfaceShares(single: Float(c[0]) / n, few: Float(c[1]) / n, good: Float(c[2]) / n)
     }
 
+    // MARK: Weak spots
+
+    /// An area of the model most of whose surface has been seen from too few directions.
+    struct WeakSpot: Equatable, Sendable {
+        var position: SIMD3<Float>
+        /// How much badly covered surface is there (dots; a dot seen from one direction counts fully, 2–3 for 0.4).
+        var weight: Float
+    }
+
+    /// The (up to) `limit` areas that need more coverage the most, the worst first and at least `apart` metres from
+    /// each other. `positions`: packed Float32 xyz; `directions`: one count per dot, as in `PointSnapshot`.
+    static func weakSpots(positions: Data, directions: Data, count: Int, cell: Float = 0.5, apart: Float = 1.0,
+                          limit: Int = 3) -> [WeakSpot] {
+        guard count > 0, directions.count >= count, positions.count >= count * 12 else { return [] }
+        struct Acc { var sum = SIMD3<Float>.zero; var weak: Float = 0; var n: Float = 0 }
+        var cells: [SIMD3<Int32>: Acc] = [:]
+        positions.withUnsafeBytes { pr in
+            directions.withUnsafeBytes { dr in
+                let p = pr.bindMemory(to: Float.self), d = dr.bindMemory(to: UInt8.self)
+                for i in 0..<count {
+                    let x = SIMD3(p[i * 3], p[i * 3 + 1], p[i * 3 + 2])
+                    let w: Float = switch level(directions: Int(d[i])) { case .single: 1; case .few: 0.4; case .good: 0 }
+                    let k = SIMD3<Int32>((x / cell).rounded(.down))
+                    cells[k, default: Acc()].n += 1
+                    if w > 0 { cells[k]!.weak += w; cells[k]!.sum += x * w }
+                }
+            }
+        }
+        // a handful of stray dots is not a surface
+        let enough = max(12, Float(count) * 0.002)
+        let found = cells.values.filter { $0.weak >= enough && $0.weak >= $0.n * 0.4 }
+            .map { WeakSpot(position: $0.sum / $0.weak, weight: $0.weak) }
+            .sorted { $0.weight != $1.weight ? $0.weight > $1.weight : $0.position.x < $1.position.x }
+        var out: [WeakSpot] = []
+        for s in found where out.count < limit && out.allSatisfy({ simd_distance($0.position, s.position) >= apart }) { out.append(s) }
+        return out
+    }
+
+    /// "2 m to your left", from where the phone is and points.
+    static func bearing(from phone: SIMD3<Float>, forward: SIMD3<Float>, to target: SIMD3<Float>) -> String {
+        let d = target - phone
+        let flat = SIMD2(d.x, d.z), f = SIMD2(forward.x, forward.z)
+        let dist = simd_length(d)
+        let metres = dist < 1 ? "under 1 m" : "\(Int(dist.rounded())) m"
+        guard simd_length(flat) > 0.3, simd_length(f) > 1e-3 else { return d.y > 0 ? "\(metres) above you" : "\(metres) below you" }
+        // angle from the view direction to the target, positive to the right
+        let a = atan2(f.x * flat.y - f.y * flat.x, simd_dot(f, flat)) * 180 / .pi
+        let side = abs(a) < 35 ? "ahead" : (abs(a) > 145 ? "behind you" : (a > 0 ? "to your right" : "to your left"))
+        return "\(metres) \(side)"
+    }
+
     // MARK: Camera height and tilt
 
     /// Prompt for a low pass below this height range (metres; audit E1).

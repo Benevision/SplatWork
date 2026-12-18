@@ -1,6 +1,6 @@
 # SplatWork — settings reference
 
-Generated from `SettingsCatalog.swift` (`SplatStudio --dump-settings`). 126 settings. **Easy** settings are always visible; **Advanced** ones appear when the toolbar is set to Advanced. The same text is in the app under **Help → Settings Reference** and behind every ⓘ button.
+Generated from `SettingsCatalog.swift` (`SplatStudio --dump-settings`). 128 settings. **Easy** settings are always visible; **Advanced** ones appear when the toolbar is set to Advanced. The same text is in the app under **Help → Settings Reference** and behind every ⓘ button.
 
 ## Contents
 
@@ -9,8 +9,8 @@ Generated from `SettingsCatalog.swift` (`SplatStudio --dump-settings`). 126 sett
 - [Sources & frame extraction](#sources--frame-extraction) — 18 settings
 - [Camera solving (SfM)](#camera-solving-sfm) — 14 settings
 - [Masking](#masking) — 4 settings
-- [Training — basics](#training--basics) — 9 settings
-- [Training — densification](#training--densification) — 13 settings
+- [Training — basics](#training--basics) — 10 settings
+- [Training — densification](#training--densification) — 14 settings
 - [Training — learning rates](#training--learning-rates) — 5 settings
 - [Training — losses & regularisation](#training--losses--regularisation) — 21 settings
 - [Compute & networking](#compute--networking) — 10 settings
@@ -371,8 +371,10 @@ Generated from `SettingsCatalog.swift` (`SplatStudio --dump-settings`). 126 sett
 | **Mode** | Easy |
 | **ID** | `edit.cropBox` |
 
-**How it works.** Use the sliders (or type values) to fit the box around your subject. While enabled the outside is only hidden; 'Apply crop' marks it deleted, and exporting writes only the remaining splats.
+**How it works.** Drag the box in the view: a disc moves that side (hold ⌥ to move the whole box), a circle turns the box about its own X, Y or Z (hold ⇧ for 15° steps) and the dot in the middle moves it.
 
+- The sliders do the same along the box's own axes.
+- While enabled the outside is only hidden; 'Apply crop' marks it deleted, and exporting writes only the remaining splats.
 - Undo with ⌘Z.
 
 ### Auto clean
@@ -1108,6 +1110,7 @@ Generated from `SettingsCatalog.swift` (`SplatStudio --dump-settings`). 126 sett
 | Setting | Default | Range | Mode |
 |---|---|---|---|
 | [Quality preset](#quality-preset) | Balanced | – | Easy |
+| [Crop before training](#crop-before-training) | Off | – | Easy |
 | [Iterations](#iterations) | 30 000 | 1 000–100 000 | Advanced |
 | [Training resolution](#training-resolution) | 1600 px | 400–4096 px | Advanced |
 | [SH degree](#sh-degree) | 3 | 0–3 | Advanced |
@@ -1130,6 +1133,23 @@ Generated from `SettingsCatalog.swift` (`SplatStudio --dump-settings`). 126 sett
 **How it works.** Start with Quick preview to check the camera solve and coverage, then train Balanced or High quality.
 
 - Times are for an M4 Pro with ~200 images.
+
+### Crop before training
+
+> Trains only what is inside a box, so all the detail goes to the subject.
+
+| | |
+|---|---|
+| **Default** | Off |
+| **Mode** | Easy |
+| **ID** | `train.crop` |
+
+**How it works.** Fit the box round your subject in the 3D view. Photos are used only where they look into the box, photos that never see it are left out, and the result contains only the splats inside.
+
+- The splat budget and the training time then go to the part you want.
+- The photos themselves are not changed: turn the crop off and train again for the whole scene.
+- A crop made on the iPhone appears here too.
+- Works on this Mac and on workers.
 
 ### Iterations
 
@@ -1268,6 +1288,7 @@ Generated from `SettingsCatalog.swift` (`SplatStudio --dump-settings`). 126 sett
 | [Densify every](#densify-every) | 100 | – | Advanced |
 | [Gradient threshold (adaptive)](#gradient-threshold-adaptive) | 0.0002 | 0.00005–0.001 | Advanced |
 | [Absolute gradients (AbsGS)](#absolute-gradients-absgs) | Off | – | Advanced |
+| [Opacity reset (adaptive)](#opacity-reset-adaptive) | Off | – | Advanced |
 | [Opacity reset interval (adaptive)](#opacity-reset-interval-adaptive) | 3000 | – | Advanced |
 | [Dead opacity](#dead-opacity) | 0.005 | – | Advanced |
 | [Initial opacity](#initial-opacity) | 0.1 | – | Advanced |
@@ -1392,9 +1413,23 @@ Generated from `SettingsCatalog.swift` (`SplatStudio --dump-settings`). 126 sett
 
 - Recommended with the adaptive strategy.
 
-### Opacity reset interval (adaptive)
+### Opacity reset (adaptive)
 
 > Periodically makes every splat nearly transparent.
+
+| | |
+|---|---|
+| **Default** | Off |
+| **Mode** | Advanced |
+| **ID** | `train.opacityResetOn` |
+
+**How it works.** Forces the optimiser to re-justify every splat. Off by default: on a vehicle capture it nearly doubled the thin needle-shaped splats and lowered quality from new angles, and the Linux trainers do not reset either.
+
+- Not used by MCMC.
+
+### Opacity reset interval (adaptive)
+
+> Steps between opacity resets, when they are on.
 
 | | |
 |---|---|
@@ -1402,7 +1437,7 @@ Generated from `SettingsCatalog.swift` (`SplatStudio --dump-settings`). 126 sett
 | **Mode** | Advanced |
 | **ID** | `train.opacityReset` |
 
-**How it works.** Forces the optimiser to re-justify every splat, which removes floaters.
+**How it works.** Also the step after which over-large splats are removed.
 
 - Not used by MCMC.
 

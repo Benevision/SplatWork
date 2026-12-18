@@ -110,6 +110,83 @@ enum PoseAssembly {
     }
 }
 
+// MARK: - Captures with refined poses
+
+extension PoseAssembly {
+    /// What the camera solver made of a capture: the scan's photos, and those added without a position.
+    struct CaptureOutcome {
+        var scan = 0, placed = 0, added = 0
+        /// Below half of the scan's photos the capture's own poses, which are complete, are the better ones.
+        var isUsable: Bool
+        var addedNote: String { added == 0 ? "" : "\(placed) of \(added) added photos placed" }
+    }
+
+    static func outcome(of sol: PoseSolution, for ds: PreparedDataset) -> CaptureOutcome {
+        let extras = ds.manifest.unplaced ?? []
+        let scan = ds.manifest.cameras.count(where: { sol.poses[$0.image] != nil })
+        return CaptureOutcome(scan: scan, placed: extras.count(where: { sol.poses[$0.image] != nil }), added: extras.count,
+                              isUsable: Double(scan) >= 0.5 * Double(ds.manifest.cameras.count))
+    }
+
+    /// The capture's dataset with the solved poses, keeping what only the capture knows.
+    static func refined(_ ds: PreparedDataset, frames: FrameSet, solution: PoseSolution, holdoutInterval: Int?) throws -> PreparedDataset {
+        let stem = { (p: String) in ((p as NSString).lastPathComponent as NSString).deletingPathExtension }
+        let captured = Dictionary(ds.manifest.cameras.map { (stem($0.image), $0) }, uniquingKeysWith: { a, _ in a })
+        let extras = Dictionary((ds.manifest.unplaced ?? []).map { (stem($0.image), $0) }, uniquingKeysWith: { a, _ in a })
+        var out = try makeDataset(frames: frames, solution: solution, holdoutInterval: holdoutInterval)
+        // The refined poses are Sim3-aligned back onto the capture's frame (rotation ≈ 0.5°), so the phone's measured
+        // gravity still holds — without it, levelling falls back to guessing from how the camera was held, which tilts
+        // handheld phone scans badly. The crop box was drawn in the same frame.
+        if out.manifest.gravityUp == nil { out.manifest.gravityUp = ds.manifest.gravityUp }
+        out.manifest.crop = ds.manifest.crop
+        // Per-frame capture data the pose solution doesn't carry: exposure (lets training see that exposure was locked and
+        // skip per-photo colour correction), time, source group and recording.
+        for i in out.manifest.cameras.indices {
+            let name = stem(out.manifest.cameras[i].image)
+            if let c = captured[name] {
+                if out.manifest.cameras[i].exposure == nil { out.manifest.cameras[i].exposure = c.exposure }
+                if out.manifest.cameras[i].time == nil { out.manifest.cameras[i].time = c.time }
+                if out.manifest.cameras[i].group == nil { out.manifest.cameras[i].group = c.group }
+                out.manifest.cameras[i].session = c.session
+            } else if let p = extras[name] {
+                out.manifest.cameras[i].exposure = p.exposure
+            }
+        }
+        let left = (ds.manifest.unplaced ?? []).filter { solution.poses[$0.image] == nil }
+        out.manifest.unplaced = left.isEmpty ? nil : left
+        try out.save()
+        return out
+    }
+}
+
+extension FrameSet {
+    /// Adds the dataset's photos without a position, so that they are masked and solved with the others.
+    mutating func addUnplaced(of ds: PreparedDataset) {
+        frames += (ds.manifest.unplaced ?? []).map { p in
+            var f = IngestedFrame(image: p.image, width: p.width, height: p.height)
+            f.focalPx = p.focal; f.mask = p.mask; f.sky = p.sky
+            return f
+        }
+    }
+}
+
+extension PreparedDataset {
+    /// Takes over the masks found for its photos.
+    mutating func takeMasks(from frames: FrameSet) {
+        let found = Dictionary(frames.frames.map { ($0.image, $0) }, uniquingKeysWith: { a, _ in a })
+        for i in manifest.cameras.indices {
+            guard let f = found[manifest.cameras[i].image] else { continue }
+            if let m = f.mask { manifest.cameras[i].mask = m }
+            if let s = f.sky { manifest.cameras[i].sky = s }
+        }
+        for i in (manifest.unplaced ?? []).indices {
+            guard let f = found[manifest.unplaced![i].image] else { continue }
+            if let m = f.mask { manifest.unplaced![i].mask = m }
+            if let s = f.sky { manifest.unplaced![i].sky = s }
+        }
+    }
+}
+
 // MARK: - Rig constraints (stereo + 360)
 
 /// Post-solve rig handling: metric rescale from a known stereo baseline, stereo-rig enforcement, and
@@ -230,18 +307,26 @@ enum RigConstraints {
 /// Writes `priors.json` in the splatprep format: `{"format":"splatpriors","convention":"opencv","frames":[...]}`
 /// with nested ROW-major `cameraToWorld` and optional `intrinsics` (matched by image basename).
 enum PriorsFile {
-    static func write(cameras: [(image: String, c2w: simd_float4x4, intrinsics: [Float]?)], to url: URL) throws {
-        let frames: [[String: Any]] = cameras.map { c in
+    static func write(cameras: [(image: String, c2w: simd_float4x4, intrinsics: [Float]?)], sessions: [Int?] = [],
+                      unplaced: [UnplacedPhoto] = [], to url: URL) throws {
+        let frames: [[String: Any]] = cameras.enumerated().map { i, c in
             var d: [String: Any] = ["image": (c.image as NSString).lastPathComponent, "cameraToWorld": c.c2w.rowMajor]
             if let k = c.intrinsics { d["intrinsics"] = k }
+            if i < sessions.count, let s = sessions[i] { d["session"] = s }
             return d
         }
-        let obj: [String: Any] = ["format": "splatpriors", "convention": "opencv", "frames": frames]
+        var obj: [String: Any] = ["format": "splatpriors", "convention": "opencv", "frames": frames]
+        if !unplaced.isEmpty {
+            obj["unplaced"] = unplaced.map { p -> [String: Any] in
+                ["image": (p.image as NSString).lastPathComponent, "intrinsics": [p.focal, p.focal, Float(p.width) / 2, Float(p.height) / 2]]
+            }
+        }
         try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]).write(to: url, options: .atomic)
     }
 
     static func write(dataset: PreparedDataset, to url: URL) throws {
-        try write(cameras: dataset.manifest.cameras.map { ($0.image, $0.c2w, [$0.fx, $0.fy, $0.cx, $0.cy]) }, to: url)
+        try write(cameras: dataset.manifest.cameras.map { ($0.image, $0.c2w, [$0.fx, $0.fy, $0.cx, $0.cy]) },
+                  sessions: dataset.manifest.cameras.map(\.session), unplaced: dataset.manifest.unplaced ?? [], to: url)
     }
 }
 

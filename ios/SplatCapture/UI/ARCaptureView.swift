@@ -18,7 +18,10 @@ struct ARCaptureView: UIViewRepresentable {
         view.scene = SCNScene()
         let renderer = PointCloudRenderer(root: view.scene.rootNode)
         renderer.apply(settings: settings)
+        let driver = DotOcclusionDriver(occlusion: renderer.occlusion, session: model.engine.session)
+        view.delegate = driver
         context.coordinator.renderer = renderer
+        context.coordinator.driver = driver
         model.renderer = renderer
         return view
     }
@@ -31,6 +34,39 @@ struct ARCaptureView: UIViewRepresentable {
 
     final class Coordinator {
         var renderer: PointCloudRenderer?
+        var driver: DotOcclusionDriver?      // the view holds its delegate weakly
+    }
+}
+
+/// Feeds each camera frame's LiDAR depth to the dots' occlusion test, on SceneKit's render thread.
+final class DotOcclusionDriver: NSObject, ARSCNViewDelegate, @unchecked Sendable {
+    private let occlusion: DotOcclusion
+    private let session: ARSession
+    private var lastFrame: TimeInterval = -1
+
+    init(occlusion: DotOcclusion, session: ARSession) {
+        self.occlusion = occlusion
+        self.session = session
+    }
+
+    func renderer(_ renderer: any SCNSceneRenderer, updateAtTime time: TimeInterval) {
+        guard let frame = session.currentFrame, frame.timestamp != lastFrame else { return }
+        lastFrame = frame.timestamp
+        let camera = frame.camera
+        let res = camera.imageResolution
+        guard let map = (frame.smoothedSceneDepth ?? frame.sceneDepth)?.depthMap,
+              CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32 else {
+            occlusion.update(depth: nil, width: 0, height: 0, bytesPerRow: 0, cameraToWorld: camera.transform,
+                             intrinsics: .one, imageSize: .one)
+            return
+        }
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        occlusion.update(depth: CVPixelBufferGetBaseAddress(map), width: CVPixelBufferGetWidth(map),
+                         height: CVPixelBufferGetHeight(map), bytesPerRow: CVPixelBufferGetBytesPerRow(map),
+                         cameraToWorld: camera.transform,
+                         intrinsics: CaptureEngine.intrinsics(camera, width: res.width, height: res.height),
+                         imageSize: SIMD2(Float(res.width), Float(res.height)))
     }
 }
 
@@ -38,12 +74,14 @@ struct ARCaptureView: UIViewRepresentable {
 @MainActor
 final class PointCloudRenderer {
     private let node = SCNNode()
+    private let material = DotGeometry.material()
+    let occlusion: DotOcclusion
     private var lastSnapshot: PointSnapshot?
     private var style: OverlayStyle = .coverage
     private var pointSize: Float = 3
-    private var visible = true
 
     init(root: SCNNode) {
+        occlusion = DotOcclusion(material: material)
         node.renderingOrder = 10
         root.addChildNode(node)
     }
@@ -52,8 +90,8 @@ final class PointCloudRenderer {
         let changed = settings.overlayStyle != style || settings.overlayPointSize != pointSize
         style = settings.overlayStyle
         pointSize = settings.overlayPointSize
-        visible = settings.showOverlay
-        node.isHidden = !visible
+        node.isHidden = !settings.showOverlay
+        occlusion.enabled = settings.hideOccludedDots
         if changed, let s = lastSnapshot { update(s) }
     }
 
@@ -64,53 +102,6 @@ final class PointCloudRenderer {
 
     func update(_ snapshot: PointSnapshot) {
         lastSnapshot = snapshot
-        guard snapshot.count > 0 else { node.geometry = nil; return }
-        let vertices = SCNGeometrySource(
-            data: snapshot.positions, semantic: .vertex, vectorCount: snapshot.count,
-            usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
-            dataOffset: 0, dataStride: 12)
-        var indices = Data(count: snapshot.count * 4)
-        indices.withUnsafeMutableBytes { raw in
-            let p = raw.bindMemory(to: UInt32.self)
-            for i in 0..<snapshot.count { p[i] = UInt32(i) }
-        }
-        let element = SCNGeometryElement(data: indices, primitiveType: .point,
-                                         primitiveCount: snapshot.count, bytesPerIndex: 4)
-        element.pointSize = CGFloat(pointSize)
-        element.minimumPointScreenSpaceRadius = CGFloat(max(1, pointSize * 0.5))
-        element.maximumPointScreenSpaceRadius = CGFloat(pointSize * 2)
-
-        var sources = [vertices]
-        let material = SCNMaterial()
-        material.lightingModel = .constant
-        material.isDoubleSided = true
-        material.writesToDepthBuffer = true
-        switch style {
-        case .color:
-            sources.append(SCNGeometrySource(
-                data: snapshot.colors, semantic: .color, vectorCount: snapshot.count,
-                usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
-                dataOffset: 0, dataStride: 12))
-            material.diffuse.contents = UIColor.white
-        case .highlight:
-            material.diffuse.contents = UIColor(red: 0.25, green: 0.95, blue: 0.75, alpha: 0.85)
-        case .coverage:
-            var colors = Data(count: snapshot.count * 12)
-            colors.withUnsafeMutableBytes { raw in
-                let c = raw.bindMemory(to: Float.self)
-                for (i, d) in snapshot.directions.prefix(snapshot.count).enumerated() {
-                    let rgb = CoverageMath.color(directions: Int(d))
-                    c[i * 3] = rgb.x; c[i * 3 + 1] = rgb.y; c[i * 3 + 2] = rgb.z
-                }
-            }
-            sources.append(SCNGeometrySource(
-                data: colors, semantic: .color, vectorCount: snapshot.count,
-                usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
-                dataOffset: 0, dataStride: 12))
-            material.diffuse.contents = UIColor.white
-        }
-        let geometry = SCNGeometry(sources: sources, elements: [element])
-        geometry.materials = [material]
-        node.geometry = geometry
+        node.geometry = DotGeometry.make(snapshot, style: style, pointSize: pointSize, material: material)
     }
 }

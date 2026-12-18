@@ -400,8 +400,14 @@ Use the **Edit** tab. Every operation can be undone (⌘Z / ⇧⌘Z), and *Resto
   - In testing it removed 16 % of a bedroom scan's splats with no change in held-out PSNR, and every floater more
     than 25 m above the ground in a drone survey.
   - It needs the project open and a finished splat.
-- **Crop box**: fit the box with the sliders or *Fit to scene*. The outside is hidden while you adjust it; *Apply
-  crop* deletes it.
+- **Crop box**: switch it on and drag it in the view. The discs (X red, Y green, Z blue; filled with the letter on the
+  positive side, hollow on the negative) move that side; hold ⌥ to move the whole box along that axis. The circles turn
+  the box about its own axes; hold ⇧ for 15° steps. The white dot moves it. The sliders do the same along the box's own
+  axes, so they stay useful after it has been turned. *Fit to scene* fits it, *Straighten* lines it up with the scene
+  again. The outside is hidden while you adjust it; *Apply crop* deletes it.
+  To leave the surroundings out of training altogether, use *Crop before training* in the Train tab: photos are used only
+  where they look into the box, so the splat budget goes to your subject. The photos are not changed. A crop made on the
+  iPhone is already switched on there.
 - **Brush**: choose Select in the toolbar and drag. Hold ⌥ to deselect. ⌘I inverts and ⌘D clears the selection;
   ⌫ deletes it. The brush selects everything along the view ray, so turn the scene to pick only front-most splats.
 - **Delete below opacity**, **Delete larger than** and **Remove isolated splats** clean up haze, oversized blobs and

@@ -73,6 +73,32 @@ xcrun altool --upload-app -f build/export/SplatCapture.ipa -t ios --apiKey <KEY>
    - If the Mac doesn't appear, use **Enter address manually** and type the IP address and port shown in SplatWork.
    - You can also **Share as .zip** with AirDrop or Files. Captures also appear in the Files app under *On My iPhone › SplatWork Capture › Captures*.
 
+### While you capture
+
+- **Dots behind surfaces are hidden** (*Settings › Hide dots behind surfaces*), so you don't see the far side of a car
+  through it. The LiDAR depth of the current view decides what is in front.
+- **Live 3D preview** at the top of the screen: the dots captured so far as a small model that turns with you, with your
+  phone and the way it points. Pulsing red rings mark the places that need more views, and a label says what to film next.
+  Drag to turn the model; the button in its corner enlarges it. Switch it off under *Settings › Live 3D preview*.
+
+### Adding to a finished capture
+
+Surfaces come out better when they were also photographed from further back, with more of the surface in each photo.
+Choose one after a capture or in the Library, under *Add to this capture*:
+
+- **Continue LiDAR scan** carries on the scan. Point the phone at a part you scanned before until it finds its place;
+  recording is blocked until then. Cancelling leaves the capture as it was. Only captures made from this version on can
+  be continued, because the phone's map of the place is saved with them.
+- **Add ultra-wide photos** takes high-resolution photos with the 0.5× camera. ARKit can't track that camera, so the photos
+  have no position: SplatWork on the Mac, or a PC running SplatWork for Linux, finds it by matching them with the scan.
+  Keep plenty of the scanned area in each photo. Photos that can't be placed are left out and counted.
+
+### Cropping a capture
+
+**Crop** in the Library puts a box round the part you want. Nothing is deleted: the box goes with the capture, and
+training keeps to it on the Mac (Train tab, *Crop before training*) and on the phone. SplatWork for Linux ignores it when
+it opens a capture itself.
+
 ### Stereo mode (wide + ultra-wide)
 
 Switch **LiDAR / Stereo** at the top of the camera screen. Stereo mode takes a photo pair from the wide and

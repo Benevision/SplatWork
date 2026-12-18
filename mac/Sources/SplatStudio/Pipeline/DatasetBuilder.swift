@@ -263,7 +263,9 @@ enum DatasetBuilder {
             var ds = try await importedAndMasked(0.6...0.7) {
                 try await CaptureImporter.importBundle(u, options: o.capture, into: dir, progress: PipelineProgress.scaled(progress, 0...0.6))
             }
+            let added = ds.manifest.unplaced?.count ?? 0
             let refine: Bool = {
+                if added > 0 { return true }      // only the solver can place photos added without a position
                 switch o.poseSolver {
                 case .splatprep: return true
                 case .objectCapture: return false
@@ -277,6 +279,7 @@ enum DatasetBuilder {
                 // triangulates with them and adjusts only the poses (prior_refine.py) instead of solving.
                 try PriorsFile.write(dataset: ds, to: dir.appendingPathComponent("priors.json"))
                 var frames = frameSet(from: ds)
+                frames.addUnplaced(of: ds)
                 var ro = o
                 if case .splatprep = o.poseSolver {} else {
                     ro.poseSolver = .splatprep(featureModelId: refineFeatures(o, worker: worker), matching: "auto", mapper: "auto")
@@ -290,35 +293,22 @@ enum DatasetBuilder {
                     if Task.isCancelled { throw CancellationError() }
                     // Refinement is a bonus: without the Models pack / an offline worker, keep the capture poses.
                     progress?(PipelineProgress(stage: "Camera solving", fraction: -1,
-                        message: "couldn't refine the capture poses (\(error.localizedDescription)) — using them as recorded"))
+                        message: "couldn't refine the capture poses (\(error.localizedDescription)) — using them as recorded"
+                            + (added > 0 ? ", without the \(added) added photos" : "")))
                     return finish(try await DensePoints.apply(ds, o, progress: denseP), progress)
                 }
                 // SfM that places only a fraction of the photos (bad masks, textureless rooms) must never
                 // replace the capture: keep the iPhone's own ARKit poses, which are complete, and say so.
-                if Double(sol.poses.count) >= 0.5 * Double(frames.frames.count) {
-                    let stem = { (p: String) in ((p as NSString).lastPathComponent as NSString).deletingPathExtension }
-                    let captured = Dictionary(ds.manifest.cameras.map { (stem($0.image), $0) }, uniquingKeysWith: { a, _ in a })
-                    let gravity = ds.manifest.gravityUp
-                    ds = try PoseAssembly.makeDataset(frames: frames, solution: sol, holdoutInterval: o.capture.images.holdoutInterval)
-                    // The refined poses are Sim3-aligned back onto the capture's frame (rotation ≈ 0.5°), so the
-                    // phone's measured gravity still holds — without it, levelling falls back to guessing from how
-                    // the camera was held, which tilts handheld phone scans badly.
-                    if ds.manifest.gravityUp == nil { ds.manifest.gravityUp = gravity }
-                    // Per-frame capture data the pose solution doesn't carry: exposure (lets training see that
-                    // exposure was locked and skip per-photo colour correction), time and source group.
-                    for i in ds.manifest.cameras.indices {
-                        guard let c = captured[stem(ds.manifest.cameras[i].image)] else { continue }
-                        if ds.manifest.cameras[i].exposure == nil { ds.manifest.cameras[i].exposure = c.exposure }
-                        if ds.manifest.cameras[i].time == nil { ds.manifest.cameras[i].time = c.time }
-                        if ds.manifest.cameras[i].group == nil { ds.manifest.cameras[i].group = c.group }
-                    }
-                    try ds.save()
+                let found = PoseAssembly.outcome(of: sol, for: ds)
+                if found.isUsable {
+                    ds = try PoseAssembly.refined(ds, frames: frames, solution: sol, holdoutInterval: o.capture.images.holdoutInterval)
                     solvedDense = sol.stats["dense"]
-                    poseNote = Self.refinementNote(sol.stats)
+                    poseNote = Self.refinementNote(sol.stats) + (added > 0 ? ", " + found.addedNote : "")
+                    if added > 0 { progress?(PipelineProgress(stage: "Camera solving", fraction: -1, message: found.addedNote)) }
                 } else {
-                    poseNote = " (capture poses kept: only \(sol.poses.count) of \(frames.frames.count) photos placed)"
+                    poseNote = " (capture poses kept: only \(found.scan) of \(ds.manifest.cameras.count) photos placed)"
                     progress?(PipelineProgress(stage: "Camera solving", fraction: -1,
-                        message: "SfM placed only \(sol.poses.count) of \(frames.frames.count) photos — keeping the capture's own (ARKit) camera poses"))
+                        message: "SfM placed only \(found.scan) of \(ds.manifest.cameras.count) photos — keeping the capture's own (ARKit) camera poses"))
                 }
             }
             ds = try await DensePoints.apply(ds, o, solved: solvedDense, progress: denseP)
@@ -569,6 +559,7 @@ enum DatasetBuilder {
                             progress: PipelineProgressHandler?) async throws -> PreparedDataset {
         guard o.masking.model != .none || o.masking.sky else { return ds }
         var frames = frameSet(from: ds)
+        frames.addUnplaced(of: ds)
         if o.masking.model != .none {
             try await FrameMasker.apply(o.masking, to: &frames, worker: o.compute != .thisMac ? worker : nil, progress: progress)
         }
@@ -576,13 +567,7 @@ enum DatasetBuilder {
             try await skyOrSkip(progress) { try await FrameMasker.applySky(to: &frames, worker: o.compute != .thisMac ? worker : nil, progress: progress) }
         }
         var out = ds
-        let masks = Dictionary(frames.frames.map { ($0.image, ($0.mask, $0.sky)) }, uniquingKeysWith: { a, _ in a })
-        for i in out.manifest.cameras.indices {
-            if let m = masks[out.manifest.cameras[i].image] {
-                if let mk = m.0 { out.manifest.cameras[i].mask = mk }
-                if let sk = m.1 { out.manifest.cameras[i].sky = sk }
-            }
-        }
+        out.takeMasks(from: frames)
         try out.save()
         try? FileManager.default.removeItem(at: ds.root.appendingPathComponent(FrameSet.fileName))
         return out

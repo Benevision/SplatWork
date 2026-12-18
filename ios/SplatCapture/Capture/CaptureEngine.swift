@@ -2,6 +2,7 @@ import ARKit
 import AVFoundation
 import Foundation
 import ImageIO
+import os
 import simd
 
 enum Guidance: Sendable, Equatable {
@@ -20,7 +21,7 @@ enum Guidance: Sendable, Equatable {
         switch self {
         case .none: nil
         case .initializing: "Initialising — move the phone slowly side to side"
-        case .relocalizing: "Relocalising — return to where you started"
+        case .relocalizing: "Point the phone at something you already scanned, from a similar spot"
         case .tooFast: "Moving too fast — slow down"
         case .tooDark: "Too dark — add light"
         case .lowFeatures: "Not enough detail — aim at textured surfaces"
@@ -68,6 +69,9 @@ struct LiveStats: Sendable {
     var rejectedBlurry: Int = 0
     var cameraPosition: SIMD3<Float> = .zero
     var cameraForward: SIMD3<Float> = SIMD3(0, 0, -1)
+    var cameraTransform = matrix_identity_float4x4
+    /// Continuing a saved capture: the phone hasn't recognised the place yet, so nothing is recorded.
+    var findingPlace = false
     var hasDepth: Bool = false
     var centerDepth: Float?
 }
@@ -111,6 +115,14 @@ final class CaptureEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     private var highResInFlight = false
     private var centerDepth: Float?
     private var autoStopSent = false
+    /// Continuing from a saved world map: ARKit's coordinates are the old ones only after it has relocalised, which
+    /// shows as tracking turning limited and then normal.
+    private var placeSearch: PlaceSearch = .done
+    private enum PlaceSearch { case starting, searching, done }
+
+    // MARK: main-actor state
+    /// The capture whose coordinates the running session still has, without a pause or reset since it was recorded.
+    @MainActor private(set) var liveWorld: URL?
 
     override init() {
         super.init()
@@ -122,7 +134,8 @@ final class CaptureEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     /// Runs (or re-runs) world tracking with `settings`.
     @MainActor
-    func run(settings: CaptureSettings, reset: Bool) {
+    func run(settings: CaptureSettings, reset: Bool, worldMap: ARWorldMap? = nil) {
+        if reset { liveWorld = nil }
         let config = ARWorldTrackingConfiguration()
         if settings.highResolutionStills,
            let hf = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing {
@@ -146,11 +159,14 @@ final class CaptureEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         config.environmentTexturing = .none
         config.isLightEstimationEnabled = true
         config.isAutoFocusEnabled = settings.autoFocus
+        config.initialWorldMap = worldMap
+        let search: PlaceSearch = worldMap == nil ? .done : .starting
         let useDepth = depth && settings.recordDepth
         delegateQueue.async { [self] in
             self.settings = settings
             self.depthEnabled = useDepth
             self.selector.settings = settings
+            if reset { self.placeSearch = search }
         }
         session.run(config, options: reset ? [.resetTracking, .removeExistingAnchors] : [])
         applyShutterCap(settings)
@@ -182,19 +198,25 @@ final class CaptureEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     @MainActor
-    func pause() { exposure.stop(); session.pause() }
+    func pause() { exposure.stop(); session.pause(); liveWorld = nil }
 
-    /// Creates a new capture bundle and starts saving keyframes into it.
+    /// Creates a new capture bundle, or opens `continuing` to add to it, and starts saving keyframes into it.
     @MainActor
-    func startRecording(settings: CaptureSettings) throws -> CaptureRecorder {
-        let (url, name) = CaptureStore.uniqueURL(for: CaptureStore.defaultName())
+    func startRecording(settings: CaptureSettings, continuing: URL? = nil) throws -> CaptureRecorder {
         let format = session.configuration?.videoFormat
         let pixels = format.map { Int($0.imageResolution.width * $0.imageResolution.height) } ?? 0
         let large = settings.highResolutionStills || pixels > 4_000_000
         let hasDepth = DeviceInfo.hasLiDAR && settings.recordDepth
-        let r = try CaptureRecorder(directory: url, name: name, settings: settings,
+        let r: CaptureRecorder
+        if let continuing {
+            r = try CaptureRecorder(continuing: continuing, settings: settings, hasLiDAR: hasDepth, largeFrames: large,
+                                    onPoints: onPoints)
+        } else {
+            let (url, name) = CaptureStore.uniqueURL(for: CaptureStore.defaultName())
+            r = try CaptureRecorder(directory: url, name: name, settings: settings,
                                     hasLiDAR: hasDepth, largeFrames: large)
-        r.onPoints = onPoints
+            r.onPoints = onPoints
+        }
         applyShutterCap(settings)
         if settings.torchWhileRecording { setTorch(true) }
         if settings.lockExposureWhileRecording { setExposureLocked(true) }
@@ -214,14 +236,54 @@ final class CaptureEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
     func stopRecording(completion: @escaping @Sendable (Result<CaptureSummary, any Error>) -> Void) {
         setExposureLocked(false)
         setTorch(false)
+        liveWorld = nil
         delegateQueue.async { [self] in
             guard let r = recorder else {
                 completion(.failure(CaptureError.noFrames))
                 return
             }
             recorder = nil
-            r.finish(completion: completion)
+            // ARKit's map of the place, so the scan can be continued another day. Not every place gives one.
+            // Saving the capture never waits long for it.
+            let finished = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable (Data?) -> Void = { data in
+                guard finished.withLock({ done in defer { done = true }; return !done }) else { return }
+                r.finish(worldMap: data) { result in
+                    let saved: Bool = if case .success = result { true } else { r.earlierFrames > 0 }
+                    if saved { Task { @MainActor in self.liveWorld = r.directory } }
+                    completion(result)
+                }
+            }
+            session.getCurrentWorldMap { map, _ in
+                finish(map.flatMap { try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true) })
+            }
+            delegateQueue.asyncAfter(deadline: .now() + 6) { finish(nil) }
         }
+    }
+
+    /// Whether a saved capture can be added to with more LiDAR scanning.
+    @MainActor
+    func canContinue(_ capture: URL) -> Bool {
+        isLive(capture) || FileManager.default.fileExists(atPath: capture.appendingPathComponent(CaptureRecorder.worldMapName).path)
+    }
+
+    @MainActor
+    private func isLive(_ capture: URL) -> Bool { liveWorld?.standardizedFileURL == capture.standardizedFileURL }
+
+    /// Gets the session into the saved capture's coordinates: at once when it was just recorded, otherwise from its
+    /// world map (the phone then has to see a part it knows before `LiveStats.findingPlace` turns false).
+    @MainActor
+    func prepareToContinue(_ capture: URL, settings: CaptureSettings) async throws {
+        if isLive(capture) { return }
+        let file = capture.appendingPathComponent(CaptureRecorder.worldMapName)
+        let box = await Task.detached(priority: .userInitiated) { () -> UncheckedSendableBox<ARWorldMap?> in
+            let map = (try? Data(contentsOf: file)).flatMap { try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: $0) }
+            return UncheckedSendableBox(map)
+        }.value
+        guard let map = box.value else {
+            throw CaptureError.cannotContinue("the phone's map of the place wasn't saved with it. Captures made from this version on keep one.")
+        }
+        run(settings: settings, reset: true, worldMap: map)
     }
 
     @MainActor
@@ -269,6 +331,10 @@ final class CaptureEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     // MARK: - ARSessionDelegate (delegate queue)
 
+    func sessionWasInterrupted(_ session: ARSession) {
+        Task { @MainActor in self.liveWorld = nil }     // another app took the camera: the coordinates may shift
+    }
+
     func session(_ session: ARSession, didFailWithError error: any Error) {
         let message: String
         if let ar = error as? ARError, ar.code == .cameraUnauthorized {
@@ -293,7 +359,13 @@ final class CaptureEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             centerDepth = Self.centerDepth(d.depthMap)
         }
 
-        if let recorder { captureIfNeeded(frame, depthData: depthData, tracking: tracking, recorder: recorder) }
+        switch placeSearch {
+        case .starting: if tracking != .normal { placeSearch = .searching }
+        case .searching: if tracking == .normal { placeSearch = .done }
+        case .done: break
+        }
+
+        if let recorder, placeSearch == .done { captureIfNeeded(frame, depthData: depthData, tracking: tracking, recorder: recorder) }
 
         if now - lastStatsTime >= 0.1 {
             lastStatsTime = now
@@ -449,10 +521,11 @@ final class CaptureEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
         let t = frame.camera.transform
         let stats = LiveStats(
             tracking: tracking, guidance: g,
-            keyframes: recorder?.framesSaved ?? 0,
+            keyframes: (recorder?.framesSaved ?? 0) + (recorder?.earlierFrames ?? 0),
             bytes: recorder?.bytesWritten ?? 0,
             rejectedBlurry: rejectedBlurry,
-            cameraPosition: t.position, cameraForward: t.forward,
+            cameraPosition: t.position, cameraForward: t.forward, cameraTransform: t,
+            findingPlace: placeSearch != .done,
             hasDepth: hasDepth, centerDepth: centerDepth)
         onStats?(stats)
     }

@@ -25,6 +25,7 @@ targets:
       - path: SplatCapture
       - path: ../mac/Sources/SplatStudio/Worker/ZipReader.swift
       - path: ../mac/Sources/SplatStudio/Worker/ZipWriter.swift
+      - path: ../mac/Sources/SplatStudio/Core/CropRegion.swift
     dependencies:
       - target: SplatTrainKit
     # No com.apple.developer.kernel.increased-memory-limit entitlement: a personal (free) Apple developer team
@@ -80,6 +81,8 @@ targets:
     sources:
       - path: SplatTrainKit
       - path: ../mac/Sources/SplatStudio/Core/Dataset.swift
+      - path: ../mac/Sources/SplatStudio/Core/CropRegion.swift
+      - path: ../mac/Sources/SplatStudio/Core/DatasetCrop.swift
       - path: ../mac/Sources/SplatStudio/Core/GaussianCloud.swift
       - path: ../mac/Sources/SplatStudio/Core/Orientation.swift
       - path: ../mac/Sources/SplatStudio/Core/TrainingConfig.swift

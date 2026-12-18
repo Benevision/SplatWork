@@ -291,14 +291,22 @@ public enum SplatMaker {
         try Task.checkCancellation()
 
         // 3. Pose refinement (SfM with the ARKit poses as priors) on a Linux worker.
-        if options.refinePoses {
+        let added = ds.manifest.unplaced?.count ?? 0
+        if options.refinePoses || added > 0 {
             if let processor {
                 ds = await refinePoses(ds, worker: processor, notes: notes, progress: scaled(0.3...0.4))
             } else {
-                notes.add("pose refinement skipped (no Linux PC running SplatWork online) — using the ARKit poses as recorded")
+                notes.add("pose refinement skipped (no Linux PC running SplatWork online) — using the ARKit poses as recorded"
+                    + (added > 0 ? ", without the \(added) surface photos, which only a PC or Mac can place" : ""))
             }
         }
         try Task.checkCancellation()
+
+        if ds.manifest.crop != nil {
+            report("Cropping", 0.4, "keeping what is inside the box")
+            ds = try ds.applyingCrop()
+            notes.add("trained on the cropped part (\(ds.manifest.cameras.count) photos see it)")
+        }
 
         // 4. Training.
         let output = workDir.appendingPathComponent("splat.ply")
@@ -310,12 +318,13 @@ public enum SplatMaker {
             notes.add("none of the chosen devices is online — training on this iPhone")
         }
         let trainRange = 0.4...1.0
-        let cloud = try await train(dataset: ds, config: cfg, useLocal: useLocal, remotes: chosen, name: capture.deletingPathExtension().lastPathComponent,
+        let trained = try await train(dataset: ds, config: cfg, useLocal: useLocal, remotes: chosen, name: capture.deletingPathExtension().lastPathComponent,
                                     notes: notes) { p in
             var p = p
             p.fraction = trainRange.lowerBound + (trainRange.upperBound - trainRange.lowerBound) * p.fraction
             progress(p)
         }
+        let cloud = ds.cropped(trained)
         report("Saving", 1, "writing \(cloud.count) splats")
         try PLYCodec.writeGaussians(cloud, to: output, shDegree: cfg.shDegree, up: ds.upVectorSIMD)
         return SplatMakeResult(plyURL: output, datasetURL: dsDir, splatCount: cloud.count, cameras: ds.manifest.cameras.count,
@@ -328,6 +337,7 @@ public enum SplatMaker {
     static func maskDataset(_ ds: PreparedDataset, _ m: MaskingOptions, worker: WorkerClient?, notes: NoteList,
                             progress: PipelineProgressHandler?) async throws -> PreparedDataset {
         var frames = frameSet(from: ds)
+        frames.addUnplaced(of: ds)
         do {
             switch m.model {
             case .none: break
@@ -350,14 +360,8 @@ public enum SplatMaker {
             return ds
         }
         var out = ds
-        let masks = Dictionary(frames.frames.map { ($0.image, ($0.mask, $0.sky)) }, uniquingKeysWith: { a, _ in a })
-        var n = 0
-        for i in out.manifest.cameras.indices {
-            if let mm = masks[out.manifest.cameras[i].image] {
-                if let mk = mm.0 { out.manifest.cameras[i].mask = mk; n += 1 }
-                if let sk = mm.1 { out.manifest.cameras[i].sky = sk }
-            }
-        }
+        out.takeMasks(from: frames)
+        let n = frames.frames.count(where: { $0.mask != nil })
         try out.save()
         try? FileManager.default.removeItem(at: ds.root.appendingPathComponent(FrameSet.fileName))
         switch m.model {
@@ -385,31 +389,27 @@ public enum SplatMaker {
     static func refinePoses(_ ds: PreparedDataset, worker: WorkerClient, notes: NoteList, progress: PipelineProgressHandler?) async -> PreparedDataset {
         do {
             try PriorsFile.write(dataset: ds, to: ds.root.appendingPathComponent("priors.json"))
-            let frames = frameSet(from: ds)
+            var frames = frameSet(from: ds)
+            frames.addUnplaced(of: ds)
             var sp = SplatPrepPoseSolver(features: "sift_lightglue", matching: "auto", mapper: "auto", cameraModel: "pinhole")
             sp.priorPoses = "priors.json"
             let sol = try await RemoteSplatPrepPoseSolver(client: worker, local: sp).solve(frames, progress: progress)
-            guard Double(sol.poses.count) >= 0.5 * Double(frames.frames.count) else {
-                notes.add("pose refinement placed only \(sol.poses.count) of \(frames.frames.count) photos — keeping the ARKit poses")
+            let found = PoseAssembly.outcome(of: sol, for: ds)
+            guard found.isUsable else {
+                notes.add("pose refinement placed only \(found.scan) of \(ds.manifest.cameras.count) photos — keeping the ARKit poses")
                 return ds
             }
-            let stem = { (p: String) in ((p as NSString).lastPathComponent as NSString).deletingPathExtension }
-            let captured = Dictionary(ds.manifest.cameras.map { (stem($0.image), $0) }, uniquingKeysWith: { a, _ in a })
-            var out = try PoseAssembly.makeDataset(frames: frames, solution: sol, holdoutInterval: nil)
-            if out.manifest.gravityUp == nil { out.manifest.gravityUp = ds.manifest.gravityUp }
-            for i in out.manifest.cameras.indices {
-                guard let c = captured[stem(out.manifest.cameras[i].image)] else { continue }
-                if out.manifest.cameras[i].exposure == nil { out.manifest.cameras[i].exposure = c.exposure }
-                if out.manifest.cameras[i].time == nil { out.manifest.cameras[i].time = c.time }
-                if out.manifest.cameras[i].group == nil { out.manifest.cameras[i].group = c.group }
-                if out.manifest.cameras[i].depth == nil, c.width == out.manifest.cameras[i].width {
-                    out.manifest.cameras[i].depth = c.depth
-                    out.manifest.cameras[i].depthWidth = c.depthWidth; out.manifest.cameras[i].depthHeight = c.depthHeight
-                }
+            let captured = Dictionary(ds.manifest.cameras.map { ($0.image, $0) }, uniquingKeysWith: { a, _ in a })
+            var out = try PoseAssembly.refined(ds, frames: frames, solution: sol, holdoutInterval: nil)
+            for i in out.manifest.cameras.indices where out.manifest.cameras[i].depth == nil {
+                guard let c = captured[out.manifest.cameras[i].image], c.width == out.manifest.cameras[i].width else { continue }
+                out.manifest.cameras[i].depth = c.depth
+                out.manifest.cameras[i].depthWidth = c.depthWidth; out.manifest.cameras[i].depthHeight = c.depthHeight
             }
             if out.manifest.points == nil { out.manifest.points = ds.manifest.points }
             try out.save()
-            notes.add("poses refined on the worker (\(sol.poses.count) of \(frames.frames.count) photos)")
+            if found.added > 0 { notes.add(found.addedNote) }
+            notes.add("poses refined on the worker (\(found.scan) of \(ds.manifest.cameras.count) photos)")
             return out
         } catch {
             notes.add("pose refinement skipped: \(error.localizedDescription)")

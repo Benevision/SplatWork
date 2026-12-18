@@ -115,11 +115,11 @@ struct AppCommands: Commands {
             Button("Delete Selected") { model.deleteSelected() }.keyboardShortcut(.delete, modifiers: [])
             Button("Invert Selection") { model.invertSelection() }.keyboardShortcut("i")
             Button("Clear Selection") { model.clearSelection() }.keyboardShortcut("d")
-            Button("Apply Crop") { model.applyCrop() }
+            Button("Apply Crop") { model.applyCrop() }.disabled(!model.viewer.cropEnabled || model.editingTrainingCrop)
             Button("Restore All") { model.restoreAll() }
         }
         CommandMenu("Training") {
-            Button("Start") { if let d = model.dataset { model.training.start(dataset: d) } }.keyboardShortcut("r").disabled(model.dataset == nil || model.training.isActive)
+            Button("Start") { model.startTraining() }.keyboardShortcut("r").disabled(model.dataset == nil || model.training.isActive)
             Button(model.training.state == .paused ? "Resume" : "Pause") {
                 model.training.state == .paused ? model.training.resume() : model.training.pause()
             }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!model.training.isActive)

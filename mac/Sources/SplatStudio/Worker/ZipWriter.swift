@@ -30,8 +30,9 @@ enum ZipWriter {
     /// Zips `directory` so that it is the single top-level entry of the archive
     /// (e.g. `Kitchen.splatcapture/manifest.json`).
     /// - Parameter progress: called with (bytesDone, bytesTotal) from the calling thread.
+    /// - Parameter excluding: names of files at the top level of `directory` to leave out.
     /// - Parameter keepParent: false = the directory's contents at the top level (no folder entry prefix).
-    static func zipDirectory(_ directory: URL, to output: URL, keepParent: Bool = true,
+    static func zipDirectory(_ directory: URL, to output: URL, keepParent: Bool = true, excluding: Set<String> = [],
                              progress: ((Int64, Int64) -> Void)? = nil) throws {
         let fm = FileManager.default
         let root = directory.lastPathComponent
@@ -45,6 +46,7 @@ enum ZipWriter {
                 let full = url.standardizedFileURL.resolvingSymlinksInPath().path
                 var rel = full.hasPrefix(basePath) ? String(full.dropFirst(basePath.count)) : url.lastPathComponent
                 if rel.hasPrefix("/") { rel.removeFirst() }
+                if excluding.contains(rel) { continue }
                 files.append((url, keepParent ? "\(root)/\(rel)" : rel, UInt64(v.fileSize ?? 0), v.contentModificationDate ?? Date()))
             }
         }

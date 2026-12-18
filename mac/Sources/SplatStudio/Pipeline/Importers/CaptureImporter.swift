@@ -32,6 +32,19 @@ struct CaptureManifest: Codable, Sendable {
         var exposureDuration: Double?
         var iso: Double?
         var sharpness: Double?
+        /// Pixel size when it differs from the manifest's, and which recording the frame belongs to (added scans).
+        var imageWidth: Int?
+        var imageHeight: Int?
+        var session: Int?
+    }
+    /// A photo added after the scan without a tracked position (the ultra-wide camera).
+    struct ExtraPhoto: Codable, Sendable {
+        var image: String
+        var width: Int
+        var height: Int
+        var focal: Float
+        var exposureDuration: Double?
+        var iso: Double?
     }
     var format: String?
     var version: Int?
@@ -49,6 +62,9 @@ struct CaptureManifest: Codable, Sendable {
     var colorEncoding: String?
     var rig: Rig?
     var frames: [Frame]
+    var extraPhotos: [ExtraPhoto]?
+    /// The part of the scene chosen on the phone, in the capture's world.
+    var crop: CropRegion?
 
     static func load(_ bundle: URL) throws -> CaptureManifest {
         try JSONDecoder().decode(CaptureManifest.self, from: Data(contentsOf: bundle.appendingPathComponent("manifest.json")))
@@ -161,6 +177,7 @@ enum CaptureImporter {
             var src: URL; var k: SourceIntrinsics; var c2w: simd_float4x4; var rel: String
             var depth: URL?; var conf: URL?; var dw: Int; var dh: Int
             var exposure: Double? = nil
+            var session: Int? = nil
         }
         var jobs: [Job] = []
         for (n, f) in kept.enumerated() {
@@ -168,7 +185,8 @@ enum CaptureImporter {
             let leftRel = f.images?["left"] ?? f.image!
             let leftSrc = bundle.appendingPathComponent(leftRel)
             let size = ImageUtil.pixelSizeRaw(leftSrc)
-            let iw = leftSensor?.width ?? m.imageWidth ?? size?.0 ?? 0, ih = leftSensor?.height ?? m.imageHeight ?? size?.1 ?? 0
+            let iw = f.imageWidth ?? leftSensor?.width ?? m.imageWidth ?? size?.0 ?? 0
+            let ih = f.imageHeight ?? leftSensor?.height ?? m.imageHeight ?? size?.1 ?? 0
             guard iw > 0, ih > 0 else { continue }
             let intr = f.intrinsics ?? leftSensor?.intrinsics ?? [ImageUtil.defaultFocal(width: iw, height: ih), ImageUtil.defaultFocal(width: iw, height: ih), Float(iw) / 2, Float(ih) / 2]
             let kL = SourceIntrinsics(width: iw, height: ih, fx: Double(intr[0]), fy: Double(intr[1]), cx: Double(intr[2]), cy: Double(intr[3]),
@@ -183,7 +201,8 @@ enum CaptureImporter {
             jobs.append(Job(src: leftSrc, k: kL, c2w: toOpenCV(leftC2W, system: system), rel: String(format: "images/%06d", idx),
                             depth: f.depth.map { bundle.appendingPathComponent($0) }, conf: f.confidence.map { bundle.appendingPathComponent($0) },
                             dw: dw, dh: dh,
-                            exposure: f.exposureDuration.flatMap { d in d > 0 ? d * (f.iso ?? 100) / 100 : nil }))
+                            exposure: f.exposureDuration.flatMap { d in d > 0 ? d * (f.iso ?? 100) / 100 : nil },
+                            session: f.session))
             if options.includeRightEye, let rr = f.images?["right"], let rs = rightSensor {
                 let rSrc = bundle.appendingPathComponent(rr)
                 let rsize = ImageUtil.pixelSizeRaw(rSrc)
@@ -219,6 +238,7 @@ enum CaptureImporter {
             var c = DatasetCamera.make(id: i, image: w.image, width: w.width, height: w.height, fx: w.fx, fy: w.fy, cx: w.cx, cy: w.cy, c2w: j.c2w)
             c.mask = w.mask
             c.exposure = j.exposure
+            c.session = j.session
             // Depth is only valid for undistorted (pinhole) sensors such as the iPhone wide camera.
             if options.copyDepth, j.k.distortion.isIdentity, let d = j.depth, j.dw > 0, j.dh > 0, FileManager.default.fileExists(atPath: d.path) {
                 var depth = try PreparedDataset.readDepth(d, width: j.dw, height: j.dh)
@@ -254,6 +274,10 @@ enum CaptureImporter {
             }
         }
         var ds = try DatasetAssembly.finalize(root: out, cameras: valid, points: pointsRel, holdoutInterval: options.images.holdoutInterval)
+        let unplaced = try await importExtraPhotos(m.extraPhotos ?? [], bundle: bundle, into: out, options: imageOpts, forceReencode: forceReencode)
+        if !unplaced.isEmpty { ds.manifest.unplaced = unplaced }
+        ds.manifest.crop = m.crop.flatMap { $0.isValid ? $0 : nil }     // the dataset keeps the capture's world
+        if ds.manifest.unplaced != nil || ds.manifest.crop != nil { try ds.save() }
         // ARKit / OpenXR worlds are gravity-aligned with +Y up: record it so levelling never has to
         // guess from camera poses (portrait captures have sideways image axes).
         if (system ?? "arkit").lowercased() != "opencv" {
@@ -263,6 +287,21 @@ enum CaptureImporter {
         }
         progress?(PipelineProgress(stage: stage, fraction: 1, message: "\(valid.count) cameras\(pointsRel != nil ? ", point cloud" : "")"))
         return ds
+    }
+
+    /// Photos without a position, written next to the others under names of their own.
+    private static func importExtraPhotos(_ photos: [CaptureManifest.ExtraPhoto], bundle: URL, into out: URL, options: ImportOptions,
+                                          forceReencode: Bool) async throws -> [UnplacedPhoto] {
+        try await parallelMap(photos.count, maxConcurrent: imageDecodeConcurrency) { i -> UnplacedPhoto? in
+            let p = photos[i], src = bundle.appendingPathComponent(p.image)
+            guard p.width > 0, p.height > 0, p.focal > 0, FileManager.default.fileExists(atPath: src.path) else { return nil }
+            let k = SourceIntrinsics(width: p.width, height: p.height, fx: Double(p.focal), fy: Double(p.focal),
+                                     cx: Double(p.width) / 2, cy: Double(p.height) / 2, distortion: .none)
+            let w = try DatasetImageWriter.write(source: src, intrinsics: k, datasetRoot: out, rel: String(format: "images/extra_%06d", i),
+                                                 options: options, forceReencode: forceReencode)
+            return UnplacedPhoto(image: w.image, width: w.width, height: w.height, focal: w.fx, mask: w.mask,
+                                 exposure: p.exposureDuration.flatMap { d in d > 0 ? d * (p.iso ?? 100) / 100 : nil })
+        }.compactMap { $0 }
     }
 
     /// Unprojects confident depth pixels of (every Nth) frame into world space, coloured from the image,

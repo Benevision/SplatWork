@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 
 struct LibraryView: View {
+    /// Closes the library and adds to a capture on the camera screen.
+    var onAdd: (CaptureAddition) -> Void = { _ in }
     @Environment(CaptureLibrary.self) private var library
     @Environment(\.dismiss) private var dismiss
     @State private var renaming: CaptureItem?
@@ -9,6 +11,7 @@ struct LibraryView: View {
     @State private var deleting: CaptureItem?
     @State private var sending: CaptureItem?
     @State private var making: CaptureItem?
+    @State private var cropping: CaptureItem?
     @State private var exporter = ZipExporter()
     @State private var errorMessage: String?
 
@@ -31,7 +34,7 @@ struct LibraryView: View {
             }
             .navigationDestination(for: CaptureItem.self) { item in
                 CaptureDetailView(item: item, onMakeSplat: { making = $0 }, onSend: { sending = $0 }, onShare: { share($0) },
-                                  onRename: { beginRename($0) }, onDelete: { deleting = $0 })
+                                  onRename: { beginRename($0) }, onDelete: { deleting = $0 }, onAdd: onAdd, onCrop: { cropping = $0 })
             }
             .task { await library.reload() }
             .refreshable { await library.reload() }
@@ -55,6 +58,7 @@ struct LibraryView: View {
             }
             .sheet(item: $sending) { SendToMacView(item: $0) }
             .fullScreenCover(item: $making) { MakeSplatView(item: $0) }
+            .fullScreenCover(item: $cropping) { CropCaptureView(item: $0) }
             .sheet(item: Binding(get: { exporter.readyURL.map(ShareFile.init) },
                                  set: { if $0 == nil { exporter.finishedSharing() } })) { file in
                 ActivityView(items: [file.url])
@@ -177,10 +181,17 @@ struct CaptureDetailView: View {
     let onShare: (CaptureItem) -> Void
     let onRename: (CaptureItem) -> Void
     let onDelete: (CaptureItem) -> Void
+    let onAdd: (CaptureAddition) -> Void
+    let onCrop: (CaptureItem) -> Void
     @Environment(CaptureLibrary.self) private var library
 
     /// The library item may have been renamed; always show the freshest copy.
-    private var current: CaptureItem { library.items.first { $0.createdAt == item.createdAt && $0.frameCount == item.frameCount } ?? item }
+    private var current: CaptureItem { library.items.first { $0.createdAt == item.createdAt } ?? item }
+
+    /// The phone's own map of the place is needed to pick the scan up again.
+    private var canContinueScan: Bool {
+        FileManager.default.fileExists(atPath: current.url.appendingPathComponent(CaptureRecorder.worldMapName).path)
+    }
 
     var body: some View {
         List {
@@ -194,6 +205,8 @@ struct CaptureDetailView: View {
             Section("Details") {
                 LabeledContent("Created", value: current.createdAt.formatted(date: .long, time: .shortened))
                 LabeledContent("Keyframes", value: "\(current.frameCount)")
+                if current.extraPhotos > 0 { LabeledContent("Ultra-wide photos", value: "\(current.extraPhotos)") }
+                if current.isCropped { LabeledContent("Cropped", value: "Yes") }
                 LabeledContent("Size", value: current.bytes.formattedBytes)
                 if let r = current.resolution { LabeledContent("Resolution", value: r) }
                 LabeledContent("Kind", value: current.isStereo ? "Stereo (wide + ultra-wide)" : "LiDAR / ARKit")
@@ -201,7 +214,25 @@ struct CaptureDetailView: View {
                 LabeledContent("Point cloud", value: current.hasPointCloud ? "Yes" : "No")
                 if let d = current.device { LabeledContent("Device", value: d) }
             }
+            if !current.isStereo {
+                Section {
+                    Button { onAdd(.scan(current)) } label: { Label("Continue LiDAR scan", systemImage: "plus.viewfinder") }
+                        .disabled(!canContinueScan)
+                    if SurfacePhotoCamera.isSupported {
+                        Button { onAdd(.photos(current)) } label: { Label("Add ultra-wide photos", systemImage: "camera.macro") }
+                    }
+                } header: {
+                    Text("Add to this capture")
+                } footer: {
+                    Text(canContinueScan
+                         ? "Film it again from further back, or where the splat came out rough. Ultra-wide photos cover a whole side at once; SplatWork on your Mac or PC works out where they were taken."
+                         : "This capture has no saved map of the place, so the LiDAR scan can't be picked up again. Captures made from this version on keep one. Ultra-wide photos can still be added.")
+                }
+            }
             Section {
+                if current.hasPointCloud && !current.isStereo {
+                    Button { onCrop(current) } label: { Label(current.isCropped ? "Change crop" : "Crop", systemImage: "crop") }
+                }
                 if current.isStereo {
                     Label("Stereo captures have no phone-tracked camera positions: send them to SplatWork on your Mac, which solves the cameras.",
                           systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)

@@ -33,6 +33,15 @@ final class CaptureViewModel {
     var autoStopMessage: String?
     var showFinished = false
 
+    /// The saved capture the next recording adds to, if any.
+    struct Continuation: Equatable { var url: URL; var name: String }
+    private(set) var continuing: Continuation?
+    /// Where the model needs filming next ("2 m to your left"), while recording.
+    private(set) var coverageNeed: String?
+
+    @ObservationIgnored let preview = LivePreviewScene()
+    @ObservationIgnored private var weakSpots: [CoverageMath.WeakSpot] = []
+    @ObservationIgnored private var lastRecorder: CaptureRecorder?
     @ObservationIgnored weak var renderer: PointCloudRenderer?
     @ObservationIgnored private var lookAtSum = SIMD3<Float>.zero
     @ObservationIgnored private var lookAtCount = 0
@@ -43,7 +52,15 @@ final class CaptureViewModel {
 
     init() {
         engine.onStats = { [weak self] s in
-            Task { @MainActor in self?.stats = s }
+            Task { @MainActor in
+                guard let self else { return }
+                self.stats = s
+                guard self.phase == .recording else { return }
+                self.preview.follow(s.cameraTransform)
+                let need = self.weakSpots.min { simd_distance($0.position, s.cameraPosition) < simd_distance($1.position, s.cameraPosition) }
+                    .map { "Film from more sides: " + CoverageMath.bearing(from: s.cameraPosition, forward: s.cameraForward, to: $0.position) }
+                if need != self.coverageNeed { self.coverageNeed = need }
+            }
         }
         engine.onKeyframe = { [weak self] e in
             Task { @MainActor in self?.handleKeyframe(e) }
@@ -52,7 +69,12 @@ final class CaptureViewModel {
             Task { @MainActor in
                 guard let self else { return }
                 self.renderer?.update(snapshot)
-                if self.phase == .recording { self.surfaceShares = CoverageMath.shares(snapshot.directions) }
+                guard self.phase == .recording else { return }
+                self.surfaceShares = CoverageMath.shares(snapshot.directions)
+                // at the start everything has been seen from one side only: no news
+                self.weakSpots = self.keyframeCount < 15 ? []
+                    : CoverageMath.weakSpots(positions: snapshot.positions, directions: snapshot.directions, count: snapshot.count)
+                self.preview.update(snapshot, keyframes: self.keyframePositions, weak: self.weakSpots, phoneAt: self.stats.cameraPosition)
             }
         }
         engine.onAutoStop = { [weak self] reason in
@@ -82,6 +104,8 @@ final class CaptureViewModel {
             engine.run(settings: settings, reset: needsReset)
             runningSettings = settings
             isSessionRunning = true
+            // a restart loses the saved capture's coordinates: find the place again
+            if needsReset, let c = continuing { beginContinuing(c.url, name: c.name, settings: settings) }
         }
         renderer?.apply(settings: settings)
         UIApplication.shared.isIdleTimerDisabled = true
@@ -94,6 +118,32 @@ final class CaptureViewModel {
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
+    // MARK: Adding to a saved capture
+
+    /// Makes the next recording add to this capture. The camera has to be running (`startSession`).
+    func beginContinuing(_ url: URL, name: String, settings: CaptureSettings) {
+        guard phase == .idle else { return }
+        continuing = Continuation(url: url, name: name)
+        Task {
+            do {
+                try await engine.prepareToContinue(url, settings: settings)
+                let cloud = await Task.detached { SavedCloud(contentsOf: url.appendingPathComponent("points.ply"),
+                                                                      views: url.appendingPathComponent(CaptureRecorder.viewsName))?.snapshot(maxPoints: 160_000) }.value
+                // the earlier dots, to find the way back by
+                if continuing?.url == url, phase == .idle, let cloud { renderer?.update(cloud) }
+            } catch {
+                continuing = nil
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelContinuing() {
+        guard phase == .idle, continuing != nil else { return }
+        continuing = nil
+        renderer?.clear()
+    }
+
     // MARK: Recording
 
     func startRecording(settings: CaptureSettings) {
@@ -104,8 +154,10 @@ final class CaptureViewModel {
         }
         // Make sure the session runs the current settings before recording.
         startSession(settings: settings)
+        let recorder: CaptureRecorder
         do {
-            _ = try engine.startRecording(settings: settings)
+            recorder = try engine.startRecording(settings: settings, continuing: continuing?.url)
+            lastRecorder = recorder
         } catch {
             errorMessage = error.localizedDescription
             return
@@ -122,7 +174,15 @@ final class CaptureViewModel {
         surfaceShares = CoverageMath.SurfaceShares()
         recordingStart = Date()
         autoStopMessage = nil
-        renderer?.clear()
+        weakSpots = []
+        coverageNeed = nil
+        preview.clear()
+        if continuing == nil { renderer?.clear() }
+        for p in recorder.earlierPoses {
+            keyframePositions.append(p.position); keyframeHeights.append(p.position.y); keyframeForwardY.append(p.forward.y)
+            lookAtSum += p.position + p.forward * 1.5; lookAtCount += 1
+        }
+        if !keyframePositions.isEmpty { cameraSpread = CoverageMath.spread(heights: keyframeHeights, forwardY: keyframeForwardY) }
         phase = .recording
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
@@ -137,9 +197,9 @@ final class CaptureViewModel {
     }
 
     func discardLastCapture() {
-        if let s = lastSummary {
-            try? FileManager.default.removeItem(at: s.url)
-        }
+        // through the recorder: for a continued capture only what was added goes
+        lastRecorder?.discard()
+        lastRecorder = nil
         lastSummary = nil
         showFinished = false
     }
@@ -147,6 +207,8 @@ final class CaptureViewModel {
     private func finished(_ result: Result<CaptureSummary, any Error>) {
         phase = .idle
         recordingStart = nil
+        coverageNeed = nil
+        continuing = nil
         switch result {
         case .success(let s):
             lastSummary = s

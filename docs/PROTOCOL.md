@@ -52,13 +52,27 @@ Kitchen.splatcapture/
       "trackingState": "normal",                 // "normal" | "limited" | "notAvailable"
       "exposureDuration": 0.0083,                // seconds, optional
       "iso": 125,                                // optional
-      "sharpness": 0.81                          // optional 0..1, higher = sharper (motion blur estimate)
+      "sharpness": 0.81,                         // optional 0..1, higher = sharper (motion blur estimate)
+      "session": 1,                              // optional: 0 (absent) = first recording, 1, 2, … = scans added later
+      "imageWidth": 3840, "imageHeight": 2160    // optional: when they differ from the manifest's (added scans)
     }
-  ]
-}
+  ],
+  "extraPhotos": [                               // optional: photos added later WITHOUT a position (ultra-wide)
+    { "image": "extra/000000.jpg", "width": 4032, "height": 3024,
+      "focal": 1600.0,                           // pixels, from the lens's stated field of view: a starting value
+      "camera": "ultrawide", "exposureDuration": 0.01, "iso": 200 }
+  ],
+  "crop": { "center": [x,y,z], "size": [x,y,z], "rotation": [x,y,z,w] }   // optional: the part wanted, in the capture's
+}                                                // world; size = full edges, rotation = box axes → world. Nothing is deleted
 ```
 
 Notes
+
+* Two recordings of one capture share a world (the phone finds its place in the saved world map), but the step from the
+  last frame of one to the first of the next is not movement: pose refinement must not treat it as such.
+* `extraPhotos` are placed by the camera solver. Importers write them as `images/extra_NNNNNN.<ext>` so that their names
+  can't match a frame's, and pass them to splatprep as `unplaced` (`priors.json`: `[{"image","intrinsics"}]`).
+* `worldmap.arkit` and `points.views` in a bundle on the phone are for continuing the scan and are not sent.
 
 * Depth maps are in the camera's frame: the depth pixel (u,v) corresponds to image pixel (u * imageWidth/depthWidth, v * imageHeight/depthHeight). Depth is the Z distance along the optical axis (not the ray length).
 * To convert a pose to the OpenCV camera convention used by the training dataset (§2): `c2w_opencv = c2w_arkit * diag(1, -1, -1, 1)`.
@@ -104,9 +118,17 @@ dataset/
       "group": "iphone",                   // optional source group (reserved: multi-source datasets)
       "exposure": 0.00079                  // optional relative exposure = shutter s × ISO / 100 (seeds appearance correction)
     }
-  ]
+  ],
+  "crop": { "center": [x,y,z], "size": [x,y,z], "rotation": [x,y,z,w] },   // optional, SplatWork only: see below
+  "appliedCrop": { … },                    // optional, SplatWork only: what to restore when the crop is changed
+  "unplaced": [ … ]                        // optional, SplatWork only: photos without a camera position
 }
 ```
+
+**Cropping needs nothing from a worker.** When training starts SplatWork turns `crop` into ordinary dataset contents: a
+mask per photo (`crop-masks/`, 255 = the pixel looks into the box, combined with the photo's own mask; at most 1024 px),
+`points` with the points in the box and a thinned set of those seen through it (`crop-points.ply`), and no cameras that see
+less than 1 % of the box. The client drops splats outside the box from the finished result.
 
 ---
 

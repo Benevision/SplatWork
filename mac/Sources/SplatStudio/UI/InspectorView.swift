@@ -196,18 +196,13 @@ struct EditPanel: View {
                 }
             }
             PanelSection(title: "Crop box", systemImage: "cube") {
-                SettingRow(id: "edit.cropBox") { Toggle("", isOn: $model.viewer.cropEnabled).labelsHidden() }
-                if model.viewer.cropEnabled || model.mode == .advanced {
-                    axisRow("X", 0); axisRow("Y", 1); axisRow("Z", 2)
-                    Text("Rotation").font(.caption).foregroundStyle(.secondary).padding(.top, 2)
-                    rotationRow("X", 0); rotationRow("Y", 1); rotationRow("Z", 2)
-                    HStack {
-                        Button("Fit to scene") { model.fitCropBox() }
-                            .help("Fits the box to the splats along its own (turned) axes")
-                        Button("Reset rotation") { model.viewer.cropRotation = .zero }.disabled(model.viewer.cropRotation == .zero)
-                        Spacer()
-                        Button("Apply crop") { model.applyCrop() }.buttonStyle(.borderedProminent).disabled(!model.viewer.cropEnabled)
-                    }
+                SettingRow(id: "edit.cropBox") {
+                    Toggle("", isOn: Binding(get: { model.viewer.cropEnabled && !model.editingTrainingCrop }, set: { model.setCropEnabled($0) })).labelsHidden()
+                }
+                if model.viewer.cropEnabled, !model.editingTrainingCrop {
+                    CropBoxControls(model: model)
+                    Button("Apply crop") { model.applyCrop() }.buttonStyle(.borderedProminent)
+                        .help("Deletes the splats outside the box (⌘Z brings them back)")
                 }
             }
             PanelSection(title: "Clean up", systemImage: "sparkles") {
@@ -238,24 +233,69 @@ struct EditPanel: View {
             }
         }
     }
+}
 
-    /// Turns the crop box about its centre (degrees about a world axis).
-    private func rotationRow(_ name: String, _ a: Int) -> some View {
-        HStack(spacing: 6) {
-            Text(name).frame(width: 14)
-            Slider(value: Binding(get: { Double(model.viewer.cropRotation[a]) },
-                                  set: { model.viewer.cropRotation[a] = Float(($0 / 1).rounded()) }), in: -180...180)
-            Text("\(Int(model.viewer.cropRotation[a]))°").monospacedDigit().font(.caption).frame(width: 40, alignment: .trailing)
+/// The crop box in numbers: both sides and a turn for each of the box's own axes, in the colours of its handles.
+struct CropBoxControls: View {
+    @Bindable var model: AppModel
+    /// The box when a turn slider was picked up, and how far it has been turned since.
+    @State private var turning: (axis: Int, start: CropRegion, degrees: Double)?
+
+    var body: some View {
+        if let box = model.viewer.crop {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(0..<3, id: \.self) { i in sides(box, i) }
+                Text("Turn").font(.caption).foregroundStyle(.secondary).padding(.top, 2)
+                ForEach(0..<3, id: \.self) { i in turn(i) }
+                HStack {
+                    Button("Fit to scene") { model.fitCropBox() }.help("Fits the box round the scene along its own axes")
+                    Button("Straighten") { model.viewer.crop?.rotation = SIMD4(0, 0, 0, 1) }.disabled(!box.isTurned)
+                        .help("Lines the box up with the scene's axes again")
+                }
+                Text("In the view: drag the discs to move a side (⌥ moves the whole box), the circles to turn it (⇧ for 15° steps) and the dot in the middle to move it.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
-    private func axisRow(_ name: String, _ a: Int) -> some View {
-        let lo = model.scene.map { $0.center[a] - $0.radius * 1.5 } ?? -10
-        let hi = model.scene.map { $0.center[a] + $0.radius * 1.5 } ?? 10
+    private func name(_ i: Int) -> some View {
+        let c = CropGizmo.colors[i]
+        return Text(CropGizmo.names[i]).bold().foregroundStyle(Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))).frame(width: 14)
+    }
+
+    /// Both faces along one of the box's own axes, measured from the middle of the scene.
+    private func sides(_ box: CropRegion, _ i: Int) -> some View {
+        let middle = model.scene?.center ?? box.center
+        let reach = Double(max((model.scene?.radius ?? 1) * 1.5, box.size[i]))
+        let mid = simd_dot(box.center - middle, box.axis(i)), half = box.size[i] / 2
+        func side(_ positive: Bool) -> Binding<Double> {
+            Binding(get: { min(max(Double(positive ? mid + half : mid - half), -reach), reach) }, set: { v in
+                let d = Float(v) - (positive ? mid + half : mid - half)
+                model.viewer.crop?.moveFace(i, positive: positive, by: positive ? d : -d)
+            })
+        }
         return HStack(spacing: 6) {
-            Text(name).frame(width: 14)
-            Slider(value: Binding(get: { Double(model.viewer.cropMin[a]) }, set: { model.viewer.cropMin[a] = min(Float($0), model.viewer.cropMax[a]) }), in: Double(lo)...Double(hi))
-            Slider(value: Binding(get: { Double(model.viewer.cropMax[a]) }, set: { model.viewer.cropMax[a] = max(Float($0), model.viewer.cropMin[a]) }), in: Double(lo)...Double(hi))
+            name(i)
+            Slider(value: side(false), in: -reach...reach).accessibilityLabel("\(CropGizmo.names[i]) negative side")
+            Slider(value: side(true), in: -reach...reach).accessibilityLabel("\(CropGizmo.names[i]) positive side")
+            Text(String(format: "%.2f", box.size[i])).monospacedDigit().font(.caption).frame(width: 44, alignment: .trailing)
+        }
+    }
+
+    /// Turns about the box's own axis. The slider starts from the middle each time: turns about different axes add up in order.
+    private func turn(_ i: Int) -> some View {
+        let now = turning.flatMap { $0.axis == i ? $0.degrees : nil } ?? 0
+        return HStack(spacing: 6) {
+            name(i)
+            Slider(value: Binding(get: { now }, set: { v in
+                guard let start = turning?.axis == i ? turning?.start : model.viewer.crop else { return }
+                turning = (i, start, v.rounded())
+                var b = start
+                b.turn(i, by: Float(v.rounded()) * .pi / 180)
+                model.viewer.crop = b
+            }), in: -90...90) { editing in if !editing { turning = nil } }
+                .accessibilityLabel("Turn about \(CropGizmo.names[i])")
+            Text("\(Int(now))°").monospacedDigit().font(.caption).frame(width: 44, alignment: .trailing)
         }
     }
 }
@@ -280,11 +320,28 @@ struct TrainPanel: View {
                 }.font(.callout)
                 HStack {
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([ds.root]) }
-                    Button { model.maskEditor = MaskEditorModel(dataset: ds) } label: { Label("Edit masks…", systemImage: "theatermask.and.paintbrush") }
+                    Button { model.editMasks() } label: { Label("Edit masks…", systemImage: "theatermask.and.paintbrush") }
                         .help("Review and edit which parts of each image training ignores (moving objects, people, the operator)")
                 }
             }
             .sheet(item: $model.maskEditor) { m in MaskEditorView(model: m) }
+            if !s.isActive {
+                PanelSection(title: "Crop", systemImage: "crop") {
+                    SettingRow(id: "train.crop") {
+                        Toggle("", isOn: Binding(get: { model.trainingCropOn }, set: { model.setTrainingCrop($0) })).labelsHidden()
+                    }
+                    if model.editingTrainingCrop {
+                        CropBoxControls(model: model)
+                        Button("Done") { model.finishTrainingCrop() }.buttonStyle(.borderedProminent)
+                    } else if let box = ds.manifest.crop {
+                        HStack {
+                            Text(String(format: "%.2f × %.2f × %.2f", box.size.x, box.size.y, box.size.z)).monospacedDigit().foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Adjust box") { model.editTrainingCrop() }
+                        }
+                    }
+                }
+            }
             if s.isActive || s.state == .finished || s.history.count > 0 { TrainingDashboard(session: s) }
             if !s.isActive {
                 PanelSection(title: "Settings", systemImage: "gearshape.2") {
@@ -292,7 +349,7 @@ struct TrainPanel: View {
                     ComputePicker(session: s, prepPlacement: $prepPlacement, dataset: ds)
                     if model.mode == .advanced { AdvancedTrainingSettings(session: s) }
                 }
-                Button { s.start(dataset: ds) } label: { Label("Start training", systemImage: "play.fill").frame(maxWidth: .infinity) }
+                Button { model.startTraining() } label: { Label("Start training", systemImage: "play.fill").frame(maxWidth: .infinity) }
                     .buttonStyle(.borderedProminent).controlSize(.large)
                 if case .failed(let e) = s.state { Label(e, systemImage: "xmark.octagon").foregroundStyle(.red).font(.callout) }
                 if let m = s.remoteMessage { Text(m).font(.caption).foregroundStyle(.orange) }

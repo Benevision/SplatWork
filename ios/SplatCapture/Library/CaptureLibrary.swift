@@ -14,6 +14,9 @@ struct CaptureItem: Identifiable, Hashable, Sendable {
     var device: String?
     /// A stereo (wide + ultra-wide) capture: photo pairs without ARKit poses, so it can't train on the phone.
     var isStereo: Bool = false
+    /// Ultra-wide photos added after the scan.
+    var extraPhotos: Int = 0
+    var isCropped: Bool = false
 
     var thumbnailURL: URL { url.appendingPathComponent("thumbnail.jpg") }
 }
@@ -56,12 +59,10 @@ final class CaptureLibrary {
             try out.write(to: manifestURL, options: .atomic)
         }
         if let i = items.firstIndex(where: { $0.url == item.url }) {
-            var updated = items[i]
-            updated = CaptureItem(url: dest, name: finalName, createdAt: updated.createdAt,
-                                  frameCount: updated.frameCount, bytes: updated.bytes,
-                                  hasLiDAR: updated.hasLiDAR, hasPointCloud: updated.hasPointCloud,
-                                  resolution: updated.resolution, device: updated.device)
-            items[i] = updated
+            let o = items[i]
+            items[i] = CaptureItem(url: dest, name: finalName, createdAt: o.createdAt, frameCount: o.frameCount, bytes: o.bytes,
+                                   hasLiDAR: o.hasLiDAR, hasPointCloud: o.hasPointCloud, resolution: o.resolution, device: o.device,
+                                   isStereo: o.isStereo, extraPhotos: o.extraPhotos, isCropped: o.isCropped)
         }
     }
 
@@ -90,7 +91,9 @@ final class CaptureLibrary {
                 hasPointCloud: fm.fileExists(atPath: url.appendingPathComponent("points.ply").path),
                 resolution: res,
                 device: summary?.device,
-                isStereo: summary?.source == StereoManifest.source))
+                isStereo: summary?.source == StereoManifest.source,
+                extraPhotos: summary?.extraPhotos?.count ?? 0,
+                isCropped: summary?.crop != nil))
         }
         return out.sorted { $0.createdAt > $1.createdAt }
     }

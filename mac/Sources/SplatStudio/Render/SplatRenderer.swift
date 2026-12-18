@@ -22,9 +22,13 @@ struct CameraUniforms {
     var cropR1 = SIMD4<Float>(0, 1, 0, 0)
     var cropR2 = SIMD4<Float>(0, 0, 1, 0)
 
-    mutating func setCropRotation(_ m: simd_float3x3) {
-        let t = m.transpose     // columns of the transpose = rows of m
-        cropR0 = SIMD4(t.columns.0, 0); cropR1 = SIMD4(t.columns.1, 0); cropR2 = SIMD4(t.columns.2, 0)
+    /// The crop box with the near and far planes; `flags` gets bit 1 when there is one.
+    mutating func setCrop(_ st: ViewerSettings, near: Float, far: Float) {
+        guard st.cropEnabled, let b = st.crop else { cropMin.w = near; cropMax.w = far; return }
+        flags |= 2
+        cropMin = SIMD4(b.center - b.size / 2, near); cropMax = SIMD4(b.center + b.size / 2, far)
+        let m = b.boxToWorld    // its columns (the box's axes) are the rows of the world → box rotation
+        cropR0 = SIMD4(m.columns.0, 0); cropR1 = SIMD4(m.columns.1, 0); cropR2 = SIMD4(m.columns.2, 0)
     }
 
     static func make(worldToCam: simd_float4x4, intr: SIMD4<Float>, width: Int, height: Int, count: Int, shDegree: Int) -> CameraUniforms {
@@ -69,40 +73,9 @@ struct ViewerSettings: Equatable, Codable {
     var renderScale: Float = 1
     var showCameras = true
     var showGrid = false
-    var showCropBox = false
     var cropEnabled = false
-    var cropMin = SIMD3<Float>(-1, -1, -1)
-    var cropMax = SIMD3<Float>(1, 1, 1)
-    /// Crop box turned about its centre: degrees about the world X, Y and Z axes (applied X, then Y, then Z).
-    var cropRotation = SIMD3<Float>(0, 0, 0)
-
-    /// The box's rotation (box axes → world).
-    var cropBoxToWorld: simd_float3x3 {
-        let r = cropRotation * (.pi / 180)
-        let cx = cos(r.x), sx = sin(r.x), cy = cos(r.y), sy = sin(r.y), cz = cos(r.z), sz = sin(r.z)
-        let Rx = simd_float3x3(rows: [SIMD3(1, 0, 0), SIMD3(0, cx, -sx), SIMD3(0, sx, cx)])
-        let Ry = simd_float3x3(rows: [SIMD3(cy, 0, sy), SIMD3(0, 1, 0), SIMD3(-sy, 0, cy)])
-        let Rz = simd_float3x3(rows: [SIMD3(cz, -sz, 0), SIMD3(sz, cz, 0), SIMD3(0, 0, 1)])
-        return Rz * Ry * Rx
-    }
-    var cropWorldToBox: simd_float3x3 { cropBoxToWorld.transpose }
-    var cropCentre: SIMD3<Float> { (cropMin + cropMax) / 2 }
-
-    /// Whether a world point is inside the (possibly turned) crop box.
-    func cropContains(_ p: SIMD3<Float>, worldToBox w: simd_float3x3? = nil) -> Bool {
-        let c = cropCentre
-        let q = (w ?? cropWorldToBox) * (p - c) + c
-        return !(any(q .< cropMin) || any(q .> cropMax))
-    }
-
-    /// The box's 8 corners in world space (bit 0: x, bit 1: y, bit 2: z of max vs min).
-    var cropCorners: [SIMD3<Float>] {
-        let c = cropCentre, R = cropBoxToWorld
-        return (0..<8).map { i in
-            let q = SIMD3<Float>(i & 1 == 0 ? cropMin.x : cropMax.x, i & 2 == 0 ? cropMin.y : cropMax.y, i & 4 == 0 ? cropMin.z : cropMax.z)
-            return c + R * (q - c)
-        }
-    }
+    /// The crop box; nil until it is first used, then fitted to the scene.
+    var crop: CropRegion? = nil
     var highlightSelection = true
     var lazySort = true
     var antialiasOverride: Bool? = nil
@@ -183,6 +156,9 @@ final class SplatRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         super.init()
     }
 
+    /// Triangles in clip space drawn on top, for the camera of this frame and the view's size in points (crop handles).
+    var overlay: ((ViewerCamera, SIMD2<Float>) -> [LineVertex])?
+
     var scene: SplatScene? {
         get { lock.lock(); defer { lock.unlock() }; return _scene }
         set { lock.lock(); _scene = newValue; lock.unlock() }
@@ -257,10 +233,8 @@ final class SplatRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                                            width: w, height: h, count: scene.count, shDegree: min(st.maxSHDegree, scene.shDegree))
             uniforms.splatScale = st.splatScale
             let aa = st.antialiasOverride ?? scene.antialiased
-            uniforms.flags = (aa ? 1 : 0) | (st.cropEnabled ? 2 : 0) | (UInt32(st.displayMode.rawValue) << 8)
-            uniforms.cropMin = SIMD4(st.cropMin, cam.near)
-            uniforms.cropMax = SIMD4(st.cropMax, cam.far)
-            uniforms.setCropRotation(st.cropWorldToBox)
+            uniforms.flags = (aa ? 1 : 0) | (UInt32(st.displayMode.rawValue) << 8)
+            uniforms.setCrop(st, near: cam.near, far: cam.far)
             uniforms.misc = SIMD4(st.alphaCutoff, st.highlightSelection ? 1 : 0, 0.3, 0)
             let key = (cam, st, ObjectIdentifier(scene), size)
             let unchanged = st.lazySort && lastKey.map { $0.0 == key.0 && $0.1 == key.1 && $0.2 == key.2 && $0.3 == key.3 } == true && gen == lastEditGeneration
@@ -309,10 +283,11 @@ final class SplatRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
             renc.setFragmentBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 0)
             renc.drawPrimitives(type: .triangleStrip, indirectBuffer: args, indirectBufferOffset: 0)
         }
-        if !lineVerts.isEmpty {
-            var vp = cam.viewProjection(width: Float(w), height: Float(h))
+        func draw(_ v: [LineVertex], _ type: MTLPrimitiveType, _ transform: simd_float4x4) {
+            guard !v.isEmpty else { return }
+            var m = transform
             renc.setRenderPipelineState(linePSO)
-            lineVerts.withUnsafeBytes { raw in
+            v.withUnsafeBytes { raw in
                 if raw.count <= 4096 {
                     renc.setVertexBytes(raw.baseAddress!, length: raw.count, index: 0)
                 } else {
@@ -320,9 +295,11 @@ final class SplatRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                     renc.setVertexBuffer(b, offset: 0, index: 0)
                 }
             }
-            renc.setVertexBytes(&vp, length: 64, index: 1)
-            renc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: lineVerts.count)
+            renc.setVertexBytes(&m, length: 64, index: 1)
+            renc.drawPrimitives(type: type, vertexStart: 0, vertexCount: v.count)
         }
+        draw(lineVerts, .line, cam.viewProjection(width: Float(w), height: Float(h)))
+        if let overlay { draw(overlay(cam, SIMD2(Float(view.bounds.width), Float(view.bounds.height))), .triangle, matrix_identity_float4x4) }
         renc.endEncoding()
         cb.present(drawable)
         let total = scene?.count ?? 0
@@ -368,9 +345,8 @@ final class SplatRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         var u = CameraUniforms.make(worldToCam: cam.worldToCamera, intr: cam.intrinsics(width: Float(width), height: Float(height)),
                                     width: width, height: height, count: scene.count, shDegree: min(st.maxSHDegree, scene.shDegree))
         u.splatScale = st.splatScale
-        u.flags = ((st.antialiasOverride ?? scene.antialiased) ? 1 : 0) | (st.cropEnabled ? 2 : 0) | (UInt32(st.displayMode.rawValue) << 8)
-        u.cropMin = SIMD4(st.cropMin, cam.near); u.cropMax = SIMD4(st.cropMax, cam.far)
-        u.setCropRotation(st.cropWorldToBox)
+        u.flags = ((st.antialiasOverride ?? scene.antialiased) ? 1 : 0) | (UInt32(st.displayMode.rawValue) << 8)
+        u.setCrop(st, near: cam.near, far: cam.far)
         u.misc = SIMD4(st.alphaCutoff, 0, 0.3, 0)
         let cb = ctx.queue.makeCommandBuffer()!
         let enc = cb.makeComputeCommandEncoder()!

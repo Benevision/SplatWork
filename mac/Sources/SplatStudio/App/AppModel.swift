@@ -87,6 +87,10 @@ final class AppModel {
     var worldUp = SIMD3<Float>(0, -1, 0)
     /// Open mask editor (sheet), if any.
     var maskEditor: MaskEditorModel? = nil
+    /// The crop-box handle under the pointer or being dragged.
+    var cropHandle: CropHandle? = nil
+    /// The box in the viewer is the project's training crop (Train tab), not the Edit tab's.
+    private(set) var editingTrainingCrop = false
     /// Step the New Project sheet opens on (snapshot harness / deep links).
     var newProjectStartStep = 0
     var stats = RenderStats()
@@ -287,9 +291,7 @@ final class AppModel {
         undoStack.removeAll(); redoStack.removeAll()
         refreshCounts()
         if frame { frameScene() }
-        if viewer.cropMin == ViewerSettings().cropMin {
-            viewer.cropMin = sc.boundsMin; viewer.cropMax = sc.boundsMax
-        }
+        if !viewer.cropEnabled { viewer.crop = nil }     // fitted to this scene when next used
     }
 
     func openDataset(_ root: URL) {
@@ -341,10 +343,10 @@ final class AppModel {
         guard onlyKept, let sc = scene, sc.count == g.count else { return g }
         let f = sc.flagsPointer
         var keep = [Bool](repeating: true, count: g.count)
-        let w = viewer.cropWorldToBox
+        let box = viewer.cropEnabled && !editingTrainingCrop ? viewer.crop : nil
         for i in 0..<g.count {
             if f[i] & 1 != 0 { keep[i] = false; continue }
-            if viewer.cropEnabled, !viewer.cropContains(g.position(i), worldToBox: w) { keep[i] = false }
+            if let box, !box.contains(g.position(i)) { keep[i] = false }
         }
         if keep.contains(false) { g = g.filtered(keep) }
         return g
@@ -454,8 +456,8 @@ final class AppModel {
         undoStack.removeAll(); redoStack.removeAll()
         selectedCount = 0; deletedCount = 0
         viewer.cropEnabled = false
-        viewer.showCropBox = false
-        viewer.cropMin = ViewerSettings().cropMin; viewer.cropMax = ViewerSettings().cropMax; viewer.cropRotation = .zero
+        viewer.crop = nil
+        editingTrainingCrop = false
         worldUp = SIMD3(0, -1, 0)
         inspectorTab = .view
         sidebar = .viewer
@@ -502,13 +504,6 @@ final class AppModel {
                 }
                 for c in corners { lines.append(.init(pos: o, color: col)); lines.append(.init(pos: c, color: col)) }
                 for i in 0..<4 { lines.append(.init(pos: corners[i], color: col)); lines.append(.init(pos: corners[(i + 1) % 4], color: col)) }
-            }
-        }
-        if viewer.showCropBox || viewer.cropEnabled {
-            let col = SIMD4<Float>(1, 0.8, 0.2, 1)
-            let v = viewer.cropCorners
-            for (i, j) in [(0,1),(2,3),(4,5),(6,7),(0,2),(1,3),(4,6),(5,7),(0,4),(1,5),(2,6),(3,7)] {
-                lines.append(.init(pos: v[i], color: col)); lines.append(.init(pos: v[j], color: col))
             }
         }
         renderer.lines = lines
@@ -583,27 +578,95 @@ final class AppModel {
         }
     }
 
-    /// Fits the crop box to the visible splats in its own (turned) axes.
-    func fitCropBox() {
-        guard let sc = scene, sc.count > 0 else { return }
-        let w = viewer.cropWorldToBox, p = sc.positionsPointer, f = sc.flagsPointer
-        var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
-        for i in 0..<sc.count where f[i] & 1 == 0 {
-            let q = w * SIMD3(p[i].x, p[i].y, p[i].z)
-            lo = simd_min(lo, q); hi = simd_max(hi, q)
-        }
-        guard lo.x <= hi.x else { return }
-        let centre = viewer.cropBoxToWorld * ((lo + hi) / 2), half = (hi - lo) / 2
-        viewer.cropMin = centre - half; viewer.cropMax = centre + half
+    // MARK: crop box
+
+    /// Shows or hides the box (and what is outside it). The first time it is fitted to the scene.
+    func setCropEnabled(_ on: Bool) {
+        if editingTrainingCrop { finishTrainingCrop() }
+        if on, viewer.crop == nil { viewer.crop = fittedCrop(like: nil) }
+        viewer.cropEnabled = on && viewer.crop != nil
+        cropHandle = nil
     }
 
+    /// A box round the visible splats along `like`'s axes. The outermost 0.5 % on each side are left out: a few stray
+    /// specks would otherwise make it many times the size of the subject.
+    private func fittedCrop(like box: CropRegion?) -> CropRegion? {
+        guard let sc = scene, sc.count > 0 else { return nil }
+        let axes = box?.boxToWorld ?? matrix_identity_float3x3, toBox = axes.transpose
+        let p = sc.positionsPointer, f = sc.flagsPointer
+        let pts = stride(from: 0, to: sc.count, by: max(1, sc.count / 400_000)).filter { f[$0] & 1 == 0 }.map { toBox * SIMD3(p[$0].x, p[$0].y, p[$0].z) }
+        guard let b = CropRegion.fitting(pts, trim: 0.005) else { return nil }
+        return CropRegion(center: axes * b.center, size: b.size, rotation: box?.rotation ?? SIMD4(0, 0, 0, 1))
+    }
+
+    func fitCropBox() { if let b = fittedCrop(like: viewer.crop) { viewer.crop = b } }
+
     func applyCrop() {
-        let box = viewer, w = viewer.cropWorldToBox
+        guard let box = viewer.crop, viewer.cropEnabled, !editingTrainingCrop else { return }
         modifyFlags { f, p, n in
-            for i in 0..<n where !box.cropContains(SIMD3(p[i].x, p[i].y, p[i].z), worldToBox: w) { f[i] |= 1 }
+            for i in 0..<n where !box.contains(SIMD3(p[i].x, p[i].y, p[i].z)) { f[i] |= 1 }
         }
         viewer.cropEnabled = false
-        updateCameraLines()
+    }
+
+    /// "Crop before training" in the Train tab: the box is kept in the project and applied when training starts.
+    var trainingCropOn: Bool { dataset?.manifest.crop != nil }
+
+    func setTrainingCrop(_ on: Bool) {
+        guard dataset != nil else { return }
+        if on { editTrainingCrop() } else {
+            editingTrainingCrop = false
+            viewer.cropEnabled = false
+            saveTrainingCrop(nil)
+        }
+    }
+
+    func editTrainingCrop() {
+        guard let ds = dataset else { return }
+        if let saved = ds.manifest.crop { viewer.crop = saved }
+        else if !viewer.cropEnabled || viewer.crop == nil { viewer.crop = fittedCrop(like: nil) }
+        guard viewer.crop != nil else {
+            alert = AlertInfo(title: "Nothing to crop", message: "This project has no point cloud to place a box around.")
+            return
+        }
+        editingTrainingCrop = true
+        viewer.cropEnabled = true
+        saveTrainingCrop(viewer.crop)
+    }
+
+    /// Saves the box and goes back to the whole scene.
+    func finishTrainingCrop() {
+        guard editingTrainingCrop else { return }
+        saveTrainingCrop(viewer.crop)
+        editingTrainingCrop = false
+        viewer.cropEnabled = false
+        cropHandle = nil
+    }
+
+    private func saveTrainingCrop(_ box: CropRegion?) {
+        guard dataset != nil, dataset?.manifest.crop != box else { return }
+        dataset?.manifest.crop = box
+        do { try dataset?.save() } catch { alert = AlertInfo(title: "Couldn't save the crop", message: error.localizedDescription) }
+    }
+
+    /// Starts training the open project, cropped if it has a crop.
+    func startTraining() {
+        finishTrainingCrop()
+        if let ds = dataset { training.start(dataset: ds) }
+    }
+
+    /// Masks are edited on the uncropped photos; the crop is applied again when training starts.
+    func editMasks() {
+        finishTrainingCrop()
+        guard let ds = dataset?.withoutAppliedCrop() else { return }
+        dataset = ds
+        maskEditor = MaskEditorModel(dataset: ds)
+    }
+
+    /// Boxes, axes and handles on top of the scene.
+    func cropOverlay(_ cam: ViewerCamera, _ size: SIMD2<Float>) -> [LineVertex] {
+        guard viewer.cropEnabled, let box = viewer.crop else { return [] }
+        return CropGizmo(box: box, cam: cam, size: size).triangles(active: cropHandle)
     }
 
     /// Auto clean status for the Edit tab.

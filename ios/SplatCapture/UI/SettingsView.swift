@@ -178,7 +178,15 @@ struct SettingsView: View {
                             SliderRow(title: "Dot size", value: floatBinding(s.overlayPointSize), range: 1...8, step: 1, unit: "")
                         }
                     }
-                    Explained("Top-down map of your path while recording, with a ring that fills in green as you cover each direction around the subject, and a bar of the heights you've filmed from (orange under 1 m) with the share of photos looking up. Default: On.") {
+                    if app.capture.showOverlay {
+                        Explained("Leave out dots that are behind something the camera sees now, such as the far side of a car or the next room, using the live LiDAR depth. Default: On.") {
+                            Toggle("Hide dots behind surfaces", isOn: s.hideOccludedDots)
+                        }
+                    }
+                    Explained("A live 3D view of the model at the top of the screen while recording: the phone and where it points, coverage colours, and rings on the areas that need filming from more sides. Drag to turn it. It takes the place of the top-down map and needs LiDAR. Default: On.") {
+                        Toggle("Live 3D preview", isOn: s.showPreview3D)
+                    }
+                    Explained("Top-down map of your path while recording (when the 3D preview is off), with a ring that fills in green as you cover each direction around the subject, and a bar of the heights you've filmed from (orange under 1 m) with the share of photos looking up. Default: On.") {
                         Toggle("Mini-map & orbit hint", isOn: s.showMiniMap)
                     }
                     Explained("A light tap each time a keyframe is saved — lets you keep your eyes on the subject. Default: On.") {

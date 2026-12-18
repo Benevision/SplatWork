@@ -255,6 +255,10 @@ seam, and the soak test passes three times.
       mode; coverage feedback from the LiDAR mesh for rooms.
       *2026-12-18: live coverage feedback built (Coverage overlay by viewing direction, height bar and hints,
       summary on Capture saved; audit E1). Not yet field-tested; the blur weights and Stereo motion gate remain.*
+      *2026-12-18, asked for by the user ahead of the scope freeze: dots behind surfaces hidden, live 3D preview with the
+      weakest areas marked, continued LiDAR scans, ultra-wide photos added to a finished capture (placed by
+      `tools/splatprep/extra_photos.py`, notes "Added photos" in section 5) and cropping. Built and tested on recorded
+      captures; none of it has run on a phone yet.*
 - [ ] **GTK parity** in this order: LiDAR depth from capture bundles, Easy mode, the preparation screen, then the
       rest of old phase 2.
 - [ ] First run: hardware check, model downloads with sizes and licences, **Try a sample**.
@@ -297,6 +301,7 @@ Update this table whenever an issue is touched. "Fixes so far" is there so the n
 | Q11 | Off-angle views smear into needles and streaks | Van capture, adaptive, 2026-11-17: clean from the capture direction, broken lettering and streaks from a side angle; earlier sliding-door report. Measured with the holdout-sector score (`tools/eval/novel_views.py sector`, [Q11_OFF_ANGLE.md](Q11_OFF_ANGLE.md)): van sector 15.04 dB against 19.99 dB for ordinary held-out photos | 1 that worked (2026-11-17): the Mac's adaptive strategy pruned every splat drawn wider than 10 % of a photo, deleting close-range surfaces while it densified; removed, with no reset on the last densify step and no evaluation right after a reset → van sector 17.84 dB (+2.8), ordinary 22.24 (+2.3); bedroom sector +1.3, ordinary +0.9. 2 more on 2026-11-18, both Mac-only departures from the other trainers: the colour grid ran on locked-exposure captures (off now: +0.4 to +0.6 dB), and opacity resets (off now: van low views +0.6 dB, needles 39 % → 22 %, benchmark scene +1.3 dB). Measured and not adopted (all within ±0.3 dB noise): larger splat budget and the High preset, neighbouring-view photo consistency, warped pseudo-views from LiDAR depth, opacity decay, needle limit 4, flatness, LiDAR depth weight 0.5, SH degree 1, SH band penalty, solid-or-gone opacity (kept as an off-by-default Mac option: 38 % fewer splats), contribution pruning (40 % fewer splats, same scores); `opacityReg` 0.001 earlier | **Open, improved.** Sector views are still 4.4 dB below ordinary ones. Next: multi-view depth / normal consistency (PGSR style, not yet implemented); how much of the gap is missing coverage; the same sector split on gsplat and Vulkan |
 | Q12 | gsplat Adaptive barely densifies | Van block 1, gsplat 1.6.0, 2026-11-18: 33,060 splats and 18.60 dB held-out, against 375,000 splats for the Vulkan trainer on the same settings. gsplat after 1.5.3 resets opacities every 3,000 steps (1.5.3 never did, through a precedence bug the Vulkan trainer copies), and each reset halves the count | 1 (2026-12-02) | **Fixed in Linux 1.7.19, confirming run owed.** No resets: 20.69 dB held-out, 504,859 splats (`j6280a5d014b`). `opacityReset` is off by default in all three trainers |
 | Q13 | Saved PLYs drawn without anti-aliasing | All three trainers train anti-aliased by default; the Mac PLY writer and reader and the Linux trainers' PLY output dropped the flag, so a reopened `.ply` (and every `.ply` scored by `tools/eval/novel_views.py`, which does not pass `--aa`) was drawn without opacity compensation: drone 22.47 → 20.64 dB, room 22.18 → 21.98 dB. Found by the parallel Codex audit ([AUDIT_2026-12-17.md](AUDIT_2026-12-17.md)) | 1 (2026-12-17): every PLY writer records `comment splatstudio_antialiased 1`, the Mac reads it | **Fixed.** Absolute numbers in Q11_OFF_ANGLE.md are understated by 0.2–1.8 dB; re-score the reference runs with `--aa` |
+| Q14 | Stereo captures: lens offset used backwards | `StereoCaptureIngest.rigOffset` reads Apple's `extrinsicMatrix` as "camera from reference". Placing 24 wide + ultra-wide pairs of the bedroom stereo capture independently in the LiDAR scan puts the ultra-wide on the other side of the wide in 24 of 24 pairs (median 0.6 cm from the factory offset with its sign turned round, 3.5 cm from it as read; 2026-12-18) | none | Open. Check on a second stereo capture, then measure the solve with the sign turned round |
 | Q10 | Capture blur | Earlier limits were undone by ARKit | 5; confirmed at 1/250 s on a phone 2026-11-16 | Solved for LiDAR mode; Stereo mode has no motion gate |
 | R1 | Memory exhaustion | 5 incidents incl. two kernel panics | 5 local guards | Open: one budget (milestone 4) |
 | R2 | GPU slots, queueing, migration | 7 releases in 3 days; a job queued for ever beside an idle GPU (fixed 1.7.15) | 1.7.3 – 1.7.15 | Works on the RTX 4080 + 610M (migration confirmed 2026-11-17); needs the soak test |
@@ -475,6 +480,31 @@ recorded 14 cm and 2° off. A first version of the solver held them there (withh
 000392 5.9 dB worse) because triangulating from recorded poses discards the matches that show the jump.
 `align_to_matches` now runs first, on the matches themselves: 24 px with phone poses, 1 px old, 0.56 px new. Not measured:
 the Linux worker (pycolmap engine checked on a 25-photo capture only) and training on the other two captures.
+
+**Added photos, 2026-12-18 (`extra_photos.py`, Mac, COLMAP 4.2.1).** 24 wide and 24 ultra-wide photos from a stereo capture of
+the bedroom (2400 px, no lens-distortion correction) placed in 223 photos of its LiDAR scan. The two lenses are a fixed
+1.93 cm apart, which the solver is not told, and the stated focal lengths were set 4 % too long and 3 % too short on
+purpose:
+
+| Version | Placed | Focal length factors found (right: 0.962 / 1.031) | Lens offset error, median / p90 / max | Rotation between the lenses, median |
+|---|---:|---:|---:|---:|
+| Matches chosen once, with the stated focal length | 48 of 48 | 0.993 / 1.005 | about 10 cm | 1.04° |
+| Matches chosen again as the focal length moves | 48 of 48 | 0.951 / 1.046 | **0.64 / 1.12 / 1.36 cm** | 0.33° |
+
+Through the whole Mac path, with 24 ultra-wide photos only and focal lengths 3 % off: 22 of 24 placed, the other two left
+out. Not measured: whether a splat trained with such photos is better, and photos taken with the app itself.
+
+**Crop before training, 2026-12-18 (Metal, Balanced, 7,000 steps, cap 800,000, MCMC; the December room corner, box 1.43 × 1.14 ×
+0.93 m).** Cropping goes through the photos' masks, so no trainer changed. Scored on the pixels of held-out photos whose LiDAR
+surface lies in the box (14 photos with enough of them), both results cut to the box:
+
+| Trained on | Photos | Splats in the box | Mean PSNR there | Time |
+|---|---:|---:|---:|---:|
+| Whole room, cut afterwards | 262 | 175,599 | 32.93 dB | 390 s |
+| The box | 161 | 392,994 | **33.61 dB** | 406 s |
+
+Better in 12 of 14 photos (+0.7 dB on average, from −0.1 to +2.5). The score counts masked pixels as perfect, so only the
+differences mean anything. One scene and one run of each; not measured on gsplat or Vulkan, which read the same masks.
 
 **Why gsplat Adaptive stays small (Issue Q12), 2026-11-20:** the installed gsplat decides whether opacities are
 reset. gsplat 1.5.3's `DefaultStrategy` tests `step % reset_every == 0 & step > 0`, which Python reads as a

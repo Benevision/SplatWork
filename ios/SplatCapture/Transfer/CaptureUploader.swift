@@ -174,7 +174,7 @@ final class CaptureUploader {
                                 progress: @escaping @Sendable (Double) -> Void) async throws {
         let work = Task.detached(priority: .userInitiated) {
             var lastReport = 0.0
-            try ZipWriter.zipDirectory(source, to: dest) { done, total in
+            try ZipWriter.zipDirectory(source, to: dest, excluding: CaptureRecorder.localFiles) { done, total in
                 let f = total > 0 ? Double(done) / Double(total) : 1
                 if f - lastReport > 0.01 || f >= 1 {
                     lastReport = f

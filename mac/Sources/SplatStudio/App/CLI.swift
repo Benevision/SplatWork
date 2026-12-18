@@ -132,7 +132,16 @@ enum CLI {
         }
         if let ds = value("--train") {
             do {
-                let dataset = try PreparedDataset.load(URL(fileURLWithPath: ds))
+                var dataset = try PreparedDataset.load(URL(fileURLWithPath: ds))
+                // --crop cx,cy,cz,sx,sy,sz sets the project's crop box (centre and size), --crop off removes it
+                if let c = value("--crop") {
+                    let v = c.split(separator: ",").compactMap { Float($0) }
+                    guard c == "off" || v.count == 6 else { throw FormatError.invalid("--crop needs cx,cy,cz,sx,sy,sz or off") }
+                    dataset.manifest.crop = c == "off" ? nil : CropRegion(center: SIMD3(v[0], v[1], v[2]), size: SIMD3(v[3], v[4], v[5]))
+                }
+                let all = dataset.withoutAppliedCrop().manifest.cameras.count
+                dataset = try dataset.applyingCrop()
+                if dataset.manifest.crop != nil { print("cropped: \(dataset.manifest.cameras.count) of \(all) photos see the box") }
                 var cfg = TrainingConfig.Preset(rawValue: value("--preset") ?? "balanced")?.config ?? TrainingConfig()
                 // --config: keys in the file override the preset (others keep the preset's values).
                 if let c = value("--config") {
@@ -159,7 +168,7 @@ enum CLI {
                 let t = MetalTrainer(dataset: dataset, config: cfg)
                 try t.prepare { print("  \($0)") }
                 var lastPrint = -1
-                let g = try t.run(previewEvery: 0) { s in
+                let trained = try t.run(previewEvery: 0) { s in
                     if s.step / 500 != lastPrint / 500 || s.step == s.totalSteps {
                         lastPrint = s.step
                         print(String(format: "  step %6d/%d  loss %.4f  psnr %5.2f  eval %@  splats %8d  %4.0f it/s  eta %@  transient %.1f%%",
@@ -169,6 +178,8 @@ enum CLI {
                         fflush(stdout)
                     }
                 }
+                let g = dataset.cropped(trained)
+                if g.count < trained.count { print("  \(trained.count - g.count) splats outside the crop box dropped") }
                 try SplatFileFormat(rawValue: out.pathExtension.lowercased())?.save(g, to: out, shDegree: nil) ?? PLYCodec.writeGaussians(g, to: out)
                 print("Wrote \(out.path) (\(g.count) splats)")
                 exit(0)
@@ -619,13 +630,14 @@ enum CLI {
                 for (dev, bs) in sched.distribute(blocks, fits: fits) { print("\(dev): blocks \(bs.map { $0.index + 1 })") }
                 let t0 = Date()
                 nonisolated(unsafe) var last: [Int: String] = [:]
-                let cloud = try await sched.trainBlockParallel(dataset: dataset, config: config, blocks: blocks, name: out.deletingPathExtension().lastPathComponent,
+                let trained = try await sched.trainBlockParallel(dataset: dataset, config: config, blocks: blocks, name: out.deletingPathExtension().lastPathComponent,
                                                                local: local ? MetalTrainingRunner() : nil, clients: clients, fits: fits) { bp in
                     let pct = Int(bp.snapshot.fraction * 10)
                     let key = "\(pct) \(bp.stage.summaryKey)"
                     if last[bp.blockIndex] != key { last[bp.blockIndex] = key
                         print(String(format: "  block %d on %@: %@ %d %%  (overall %.0f %%, %.0f s)", bp.blockIndex + 1, bp.deviceId, bp.stage.label, pct * 10, bp.overall * 100, Date().timeIntervalSince(t0))) }
                 }
+                let cloud = dataset.cropped(trained)
                 try PLYCodec.writeGaussians(cloud, to: out, up: dataset.upVectorSIMD)
                 print("merged \(cloud.count) splats in \(Int(Date().timeIntervalSince(t0))) s → \(out.path)")
             } catch { failure = error }

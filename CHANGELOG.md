@@ -6,6 +6,24 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **SplatWork Capture: add to a finished capture, crop it, and see what you have.** Built and tested on recorded captures;
+  not yet tried on a phone.
+  - **Add to this capture** (after a capture or in the Library): continue the LiDAR scan, or take high-resolution
+    ultra-wide photos that cover a whole side at once. The phone can't track the ultra-wide camera, so SplatWork on the
+    Mac or PC works out where those photos were taken. Measured with 48 photos of a bedroom whose lenses sit a known
+    distance apart: all placed, the distance between the two lenses right to 0.6 cm at the median and 1.4 cm at worst,
+    although the stated focal lengths were 3–4 % off.
+  - **Crop** puts a box round the part you want. Nothing is deleted; training keeps to it.
+  - Dots behind a surface are hidden, so the far side of a car no longer shows through it.
+  - A **live 3D preview** at the top of the capture screen shows the model so far, the phone, and red rings on the areas
+    that need filming from more sides.
+- **Mac: a crop box you can drag.** Discs labelled X, Y and Z move the sides, circles turn the box and the dot in the
+  middle moves it. The sliders now follow the box's own axes, so they still make sense after it has been turned.
+- **Mac: crop before training** (Train tab, off unless you crop). Photos are used only where they look into the box, photos
+  that never see it are left out, and the result holds only what is inside. It works on this Mac and on workers. Measured
+  on one room, same steps and splat budget: surfaces in the box score 0.7 dB higher (better in 12 of 14 held-out photos),
+  with 392,994 splats on them instead of 175,599. Training takes about as long (406 against 390 s).
+
 - **Steadier camera positions for iPhone captures.** "Refine capture poses" now uses SplatWork's own solver instead of
   COLMAP's bundle adjuster, which ignored the phone's recorded path and could throw single cameras up to 27 cm off. The
   new one holds cameras to the recorded path, ignores wrong matches, lets photos with few matches follow their

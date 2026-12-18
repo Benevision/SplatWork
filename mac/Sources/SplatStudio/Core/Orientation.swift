@@ -139,6 +139,7 @@ extension PreparedDataset {
     /// centre the origin. Rewrites cameras, `points3d.ply` and `dataset.json`. Depth maps and images
     /// are camera-relative and unchanged. Splats trained afterwards open upright in any 3DGS viewer.
     mutating func normalizeOrientation() throws {
+        self = withoutAppliedCrop()      // it holds cameras and points in the old coordinates; training applies it again
         let gravity = manifest.gravityUp.flatMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil }
         guard let up = gravity.map({ simd_normalize($0) }) ?? Orientation.estimateUp(cameras: manifest.cameras) else { return }
         let q = Orientation.rotation(from: up, to: Orientation.standardUp)
@@ -155,6 +156,7 @@ extension PreparedDataset {
             for i in pc.points.indices { pc.points[i] = q.act(pc.points[i] - center) }
             try PLYCodec.writePointCloud(pc, to: pURL)
         }
+        manifest.crop = manifest.crop?.transformed(rotation: simd_float3x3(q), translation: -q.act(center))
         recomputeSceneBounds()
         manifest.upVector = [0, -1, 0]
         if manifest.gravityUp != nil { manifest.gravityUp = [0, -1, 0] }

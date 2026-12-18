@@ -27,6 +27,7 @@ final class PointFusion {
     private var views: [UInt32] = []
 
     var count: Int { sums.count }
+    var voxelSize: Float { voxel }
 
     init(voxelSize: Float, minConfidence: UInt8, maxDepth: Float, maxVoxels: Int = 1_500_000) {
         self.voxel = max(0.003, voxelSize)
@@ -87,6 +88,31 @@ final class PointFusion {
                 }
             }
         }
+    }
+
+    /// Weight of a voxel taken over from a saved cloud: new readings still move it a little.
+    private static let savedWeight: Float = 8
+
+    /// Starts from the cloud of an earlier recording (`writePLY`'s output), so a continued scan adds to it.
+    func seed(_ cloud: SavedCloud) {
+        for (i, p) in cloud.positions.enumerated() where p.x.isFinite && p.y.isFinite && p.z.isFinite {
+            let key = key(of: p)
+            guard index[key] == nil else { continue }
+            index[key] = Int32(sums.count)
+            sums.append(SIMD4(p * Self.savedWeight, Self.savedWeight))
+            colorSums.append(cloud.colors[i] * Self.savedWeight)
+            views.append(i < cloud.views.count ? cloud.views[i] : 0)
+        }
+    }
+
+    /// From where each point was seen, in `writePLY`'s order: one UInt32 (little-endian) per point.
+    func writeViews(to url: URL) throws {
+        try views.map(\.littleEndian).withUnsafeBytes { Data($0) }.write(to: url, options: .atomic)
+    }
+
+    private func key(of p: SIMD3<Float>) -> Int64 {
+        let q = (p / voxel).rounded(.down)
+        return Self.key(Int64(q.x), Int64(q.y), Int64(q.z))
     }
 
     /// Doubles the voxel size, merging existing voxels (sums and colour sums add up).
@@ -153,6 +179,7 @@ final class PointFusion {
         ply
         format binary_little_endian 1.0
         comment SplatWork Capture fused LiDAR point cloud (ARKit world, metres)
+        comment voxel \(voxel)
         element vertex \(n)
         property float x
         property float y
@@ -192,5 +219,59 @@ final class PointFusion {
     private func appendFloat(_ data: inout Data, _ v: Float) {
         var le = v.bitPattern.littleEndian
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+}
+
+/// A capture's saved `points.ply` (`PointFusion.writePLY`), for continuing a scan and for the crop view.
+struct SavedCloud: Sendable {
+    var positions: [SIMD3<Float>] = []
+    /// 0…255 per channel.
+    var colors: [SIMD3<Float>] = []
+    /// Per point, the directions it was seen from (`CoverageMath.directionBit`); empty when not saved.
+    var views: [UInt32] = []
+    /// Voxel size it was built with; nil for captures from before it was recorded.
+    var voxel: Float?
+
+    /// Reads this app's own layout only (binary, x y z float + red green blue uchar); nil for anything else.
+    /// `views`: the file `PointFusion.writeViews` wrote with it, if wanted.
+    init?(contentsOf url: URL, views viewsURL: URL? = nil) {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let end = data.prefix(4096).range(of: Data("end_header\n".utf8)) else { return nil }
+        let header = String(decoding: data[..<end.lowerBound], as: UTF8.self).split(separator: "\n").map(String.init)
+        let wanted = ["property float x", "property float y", "property float z",
+                      "property uchar red", "property uchar green", "property uchar blue"]
+        guard header.contains("format binary_little_endian 1.0"), header.filter({ $0.hasPrefix("property") }) == wanted,
+              let n = header.first(where: { $0.hasPrefix("element vertex ") }).flatMap({ Int($0.dropFirst(15)) }),
+              n >= 0, n <= (data.count - end.upperBound) / 15 else { return nil }
+        voxel = header.first { $0.hasPrefix("comment voxel ") }.flatMap { Float($0.dropFirst(14)) }
+        positions.reserveCapacity(n); colors.reserveCapacity(n)
+        data.withUnsafeBytes { raw in
+            var o = end.upperBound
+            for _ in 0..<n {
+                func f(_ k: Int) -> Float { Float(bitPattern: UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: o + k, as: UInt32.self))) }
+                positions.append(SIMD3(f(0), f(4), f(8)))
+                colors.append(SIMD3(Float(raw[o + 12]), Float(raw[o + 13]), Float(raw[o + 14])))
+                o += 15
+            }
+        }
+        if let viewsURL, let d = try? Data(contentsOf: viewsURL), d.count == n * 4 {
+            views = d.withUnsafeBytes { raw in
+                (0..<n).map { UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self)) }
+            }
+        }
+    }
+
+    /// At most `maxPoints` of the points, as a snapshot for display.
+    func snapshot(maxPoints: Int) -> PointSnapshot {
+        let step = max(1, (positions.count + maxPoints - 1) / max(1, maxPoints))
+        var pos: [Float] = [], col: [Float] = [], dirs: [UInt8] = []
+        for i in stride(from: 0, to: positions.count, by: step) {
+            let p = positions[i], c = colors[i] / 255
+            pos += [p.x, p.y, p.z]; col += [c.x, c.y, c.z]
+            dirs.append(i < views.count ? UInt8(views[i].nonzeroBitCount) : 0)
+        }
+        let n = pos.count / 3
+        return PointSnapshot(positions: pos.withUnsafeBytes { Data($0) }, colors: col.withUnsafeBytes { Data($0) },
+                             directions: Data(dirs), count: n)
     }
 }

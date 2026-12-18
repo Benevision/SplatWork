@@ -2,6 +2,18 @@ import Foundation
 import simd
 
 /// One posed, undistorted pinhole camera of a prepared dataset (PROTOCOL.md §2).
+/// A photo of the dataset that has no camera position (yet).
+struct UnplacedPhoto: Codable, Hashable {
+    var image: String
+    var width: Int
+    var height: Int
+    /// Focal length in pixels from the lens's stated field of view; the principal point is the middle.
+    var focal: Float
+    var mask: String? = nil
+    var sky: String? = nil
+    var exposure: Double? = nil
+}
+
 struct DatasetCamera: Codable, Identifiable, Hashable {
     var id: Int
     var image: String
@@ -29,6 +41,9 @@ struct DatasetCamera: Codable, Identifiable, Hashable {
     /// Relative exposure (shutter seconds × ISO / 100) when the source records it (iPhone captures).
     /// Seeds per-image exposure correction during training.
     var exposure: Double? = nil
+    /// iPhone captures: 0 (absent) = the first recording, 1, 2, … = scans added to it later. The solver must not treat
+    /// the step from one to the next as movement.
+    var session: Int? = nil
 
     var c2w: simd_float4x4 {
         get {
@@ -60,6 +75,12 @@ struct DatasetManifest: Codable {
     /// Takes precedence over the camera-based estimate when levelling.
     var gravityUp: [Float]? = nil
     var points: String? = nil
+    /// Only this box is to be trained, in the dataset's coordinates (from the iPhone or the Train panel).
+    var crop: CropRegion? = nil
+    /// Set while the photos' masks, the points and the list of cameras are cropped to it (`DatasetCrop.swift`).
+    var appliedCrop: AppliedCrop? = nil
+    /// Photos whose position isn't known (ultra-wide photos added to a scan, until the camera solver places them).
+    var unplaced: [UnplacedPhoto]? = nil
     var cameras: [DatasetCamera] = []
 }
 
@@ -76,7 +97,8 @@ struct PreparedDataset {
         // Manifest paths are joined onto `root`; one with a ".." component could reach files
         // outside the dataset folder (the manifest may come from an upload in worker mode).
         var paths: [String] = m.points.map { [$0] } ?? []
-        for c in m.cameras { paths += [c.image] + [c.mask, c.sky, c.depth].compactMap { $0 } }
+        if let a = m.appliedCrop { paths += [a.points].compactMap { $0 } + a.masks.values }
+        for c in m.cameras + (m.appliedCrop?.removed ?? []) { paths += [c.image] + [c.mask, c.sky, c.depth].compactMap { $0 } }
         for p in paths where !isInsideRoot(p) {
             throw FormatError.invalid("path escapes the dataset folder: \(p)")
         }
