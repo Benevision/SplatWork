@@ -411,6 +411,40 @@ under opacity 0.005 at the end. The gap between training and held-out views is 4
 gsplat Adaptive does not densify here, then repeat this pair; a Vulkan Adaptive run with the same 44 held-out
 photos would give the missing cross-trainer number.
 
+**Q1 on the Mac, 2026-12-18 (Metal trainer, `SplatStudio --train`, High preset: 30,000 steps, cap 1.5 M, 1600 px;
+iPhone LiDAR capture of a room corner, 262 photos with ARKit poses, every eighth photo held out = 33 views):**
+
+| Strategy | Held-out PSNR | Held-out SSIM | Training PSNR (step 30,000) | Splats trained / exported | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| MCMC (shipped default) | **23.75 dB** | **0.758** | 26.5 dB | 1,500,000 / 840,878 | 15.7 GB |
+| Adaptive | 23.44 dB | 0.749 | 27.1 dB | 1,500,000 / 1,500,000 | 17.1 GB |
+
+Held-out PSNR along the way (MCMC / Adaptive): 20.8 / 21.3 at 2,000, 22.7 / 23.1 at 10,000, 23.8 / 23.3 at
+20,000. Adaptive leads until 12,000 and is behind from 14,000; it wins 14 of the 33 views, and the worst view
+(000232, a close look along the cabinet) drops from 15.9 to 14.1 dB. MCMC did not collapse at 1.5 M on the Metal
+trainer here: held-out PSNR climbed to 23.8 dB by 24,000 and then stayed within 0.1 dB. Both trained at about 20
+it/s once at the cap (MCMC 25 min wall clock; Adaptive's 50 min wall clock is twice what its step rate implies,
+so the run was held up, probably by the Mac sleeping, and is not a timing). **So this scene does not support
+making Adaptive the default for High on the Mac**: it is 0.3 dB and 0.009 SSIM behind, with 78 % more splats in
+the file. This is one scene and one run of each; every-eighth-photo views do not score off-angle quality (Q11),
+and it does not test the van capture, where the gsplat and Vulkan trainers collapsed at a 3.1 M cap (2026-11-17).
+**Decision, 2026-12-18: MCMC stays the default in all three trainers;** the uncommitted change to Adaptive was
+undone. Q1 itself stays open.
+
+**Q1 / Q11 low views on the Mac, 2026-12-18 (same capture and High preset; `novel_views.py sector --by low`: the 26
+lowest photos held out as well as every eighth photo, 206 training photos):**
+
+| Strategy | Low PSNR | Low SSIM | Ordinary PSNR | Ordinary SSIM | Splats | Needles | Opacity < 0.05 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MCMC | 19.48 dB | **0.693** | **23.70 dB** | **0.760** | 832,664 | 16.7 % | 17.3 % |
+| Adaptive | 19.61 dB | 0.681 | 23.43 dB | 0.753 | 1,500,000 | 27.0 % | 10.6 % |
+
+On the low views PSNR is a tie (Adaptive +0.1 dB, ahead on 16 of 26) and SSIM favours MCMC on 24 of 26. Both lose
+about 4 dB against ordinary held-out views, so on this scene the strategy is not what limits low views. One run
+each. The test is mild: the held-out low cameras are a median 6 cm, at most 23 cm, from a training camera. Training
+times (48 and 30 min) are not comparable: the Mac went from battery to mains power between or during the runs. The
+decision to keep MCMC stands.
+
 **Q6 pose refinement, 2026-12-18 (Mac, COLMAP 4.2.1 matches and triangulation).** Same solver database for old and new,
 15 % of the point tracks withheld from both, three runs each with a different further 10 % removed. "Error" is the
 distance of the withheld matches to their epipolar lines, cut off at 3 px (mean of the three runs); "spread" is how far
