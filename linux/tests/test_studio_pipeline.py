@@ -259,6 +259,22 @@ def test_capture_import_priors(tmp_path, monkeypatch):
     np.testing.assert_allclose(pri[0].c2w[:3, :3], np.diag([1, -1, -1]))
 
 
+def test_capture_import_takes_added_photos_under_names_of_their_own(tmp_path):
+    b = tmp_path / "K.splatcapture"
+    for d in ("images", "extra"):
+        (b / d).mkdir(parents=True)
+        Image.fromarray(np.zeros((4, 4, 3), np.uint8)).save(b / d / "000000.jpg")
+    (b / "manifest.json").write_text(json.dumps({"format": "splatcapture", "version": 1, "imageWidth": 4, "imageHeight": 4,
+        "frames": [{"index": 0, "image": "images/000000.jpg", "intrinsics": [3, 3, 2, 2], "cameraToWorld": np.eye(4).ravel().tolist()}],
+        "extraPhotos": [{"image": "extra/000000.jpg", "width": 4, "height": 4, "focal": 2},
+                        {"image": "extra/missing.jpg", "width": 4, "height": 4, "focal": 2}]}))
+    ds = tmp_path / "ds"
+    assert importers.import_capture(b, ds)["images"] == 2
+    assert sorted(p.name for p in (ds / "images").iterdir()) == ["000000.jpg", "extra_000000.jpg"]
+    pri = json.loads((ds / "priors.json").read_text())
+    assert [p["image"] for p in pri["extraPhotos"]] == ["images/extra_000000.jpg"]
+
+
 def test_360_photos_pipeline_rig_nadir_masks_and_manual_layer(server, tmp_path):
     """360° photos folder → views cut here → nadir layer + the mask editor's layer stacked → rig solve."""
     client, backend, _ = server

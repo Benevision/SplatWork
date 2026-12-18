@@ -218,14 +218,27 @@ def _triangulate(colmap: Optional[str], db: Path, image_dir: Path, src: Path, tr
 
 
 def refine_poses(colmap: Optional[str], db: Path, image_dir: Path, priors: dict, work: Path,
-                 log_path: Optional[Path], progress: Callable[[float, str], None]) -> Tuple[Reconstruction, dict]:
+                 log_path: Optional[Path], progress: Callable[[float, str], None],
+                 unplaced: Optional[dict] = None) -> Tuple[Reconstruction, dict]:
     """Triangulate with the prior poses, then adjust poses held to the priors (twice). Returns (reconstruction, info).
+    ``unplaced``: photos without a pose, placed among the result (``extra_photos.py``).
     ``colmap``: the COLMAP executable, or None to use pycolmap (Linux worker: no COLMAP CLI)."""
     from types import SimpleNamespace
 
     from .pose_ba import adjust, align_to_matches, drop_bad_points
 
     names = sorted(priors)
+
+    def with_extras(rec: Reconstruction, info: dict) -> Tuple[Reconstruction, dict]:
+        if unplaced:
+            from . import extra_photos
+
+            progress(0.9, f"placing {len(unplaced)} added photos")
+            rec, info["extraPhotos"] = extra_photos.place(rec, db, unplaced, lambda poses: triangulated(poses, "x")[0],
+                                                          lambda f, m: progress(0.9 + 0.09 * f, m))
+            info["numRegistered"] = len(rec.images)
+        return rec, info
+
     progress(0.02, "comparing the capture's poses with the photo matches")
     K, pairs = pair_matches(db, names)
     start, aligned = align_to_matches(names, priors, K, pairs)
@@ -291,11 +304,15 @@ def refine_poses(colmap: Optional[str], db: Path, image_dir: Path, priors: dict,
     if why:
         info["note"] = "refinement rejected, kept the capture's poses: " + "; ".join(why)
         rec, _ = triangulated(priors, "0")          # the prior poses, which stay as they were
+        rec, info = with_extras(rec, info)
         progress(1.0, info["note"])
         return rec, info
-    progress(1.0, f"refined {len(rec.images)} poses ({info['weakFrames']} with few matches follow their neighbours): "
+    moved = len(rec.images)
+    rec, info = with_extras(rec, info)
+    progress(1.0, f"refined {moved} poses ({info['weakFrames']} with few matches follow their neighbours): "
                   f"median {info['medianRotationChangeDeg']}°, {info['medianPositionChangeM'] * 100:.1f} cm; "
-                  f"median reprojection error {first_error or 0:.2f} → {last_error or 0:.2f} px")
+                  f"median reprojection error {first_error or 0:.2f} → {last_error or 0:.2f} px"
+                  + (f"; placed {info['extraPhotos']['placed']} of {len(unplaced)} added photos" if unplaced else ""))
     return rec, info
 
 

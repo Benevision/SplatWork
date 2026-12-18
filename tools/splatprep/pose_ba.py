@@ -277,9 +277,8 @@ def align_to_matches(names: Sequence[str], priors: dict, intrinsics: np.ndarray,
 
     c2w = np.stack([np.asarray(priors[n].c2w, float) for n in names])
     R, C = c2w[:, :3, :3].transpose(0, 2, 1), c2w[:, :3, 3].copy()
-    order = _order(names, priors)
     p = Problem(R=R, C=C, X=None, K=intrinsics, cam=None, pt=None, uv=None, R0=R.copy(), C0=C.copy(),
-                chain=np.array(list(zip(order[:-1], order[1:])), np.int64).reshape(-1, 2))
+                chain=_chain(names, priors))
     ext = float(np.linalg.norm(C - C.mean(0), axis=1).max())
     rng = np.random.default_rng(0)
     ii, jj, u1, u2 = [], [], [], []
@@ -347,6 +346,14 @@ def _order(names: Sequence[str], priors: dict) -> List[int]:
     return sorted(range(len(names)), key=lambda k: names[k])
 
 
+def _chain(names: Sequence[str], priors: dict) -> np.ndarray:
+    """(L, 2) neighbouring frames of one recording. Between two recordings (a scan continued later) the phone
+    relocalised, so there is no recorded motion to hold them to."""
+    order = _order(names, priors)
+    part = [getattr(priors[n], "session", 0) for n in names]
+    return np.array([(a, b) for a, b in zip(order[:-1], order[1:]) if part[a] == part[b]], np.int64).reshape(-1, 2)
+
+
 def adjust(rec: Reconstruction, priors: dict, iterations: int = 30) -> dict:
     """Refine the poses and points of ``rec`` (triangulated in the priors' frame) in place, held to ``priors``.
     Only images with a prior take part. Returns :func:`solve`'s facts plus the observations of every frame."""
@@ -369,13 +376,12 @@ def adjust(rec: Reconstruction, priors: dict, iterations: int = 30) -> dict:
     used, pt_i = np.unique(pt_i, return_inverse=True)
     c2w = np.stack([im.c2w() for im in ims])
     rec0 = np.stack([np.asarray(priors[im.name].c2w, float) for im in ims])
-    order = _order([im.name for im in ims], priors)
     p = Problem(R=c2w[:, :3, :3].transpose(0, 2, 1), C=c2w[:, :3, 3],
                 X=np.stack([rec.points3D[int(i)].xyz for i in pids[used]]).astype(float),
                 K=np.array([rec.cameras[im.camera_id].pinhole() for im in ims], float),
                 cam=cam_i, pt=pt_i.ravel(), uv=np.concatenate(uv),
                 R0=rec0[:, :3, :3].transpose(0, 2, 1), C0=rec0[:, :3, 3],
-                chain=np.array(list(zip(order[:-1], order[1:])), np.int64).reshape(-1, 2))
+                chain=_chain([im.name for im in ims], priors))
     info = solve(p, iterations)
     for k, im in enumerate(ims):
         m = np.eye(4)

@@ -12,7 +12,11 @@ Accepted files (auto-detected):
                     "cameraToWorld": [[...4],[...4],[...4],[...4]]   // nested = ROW-major
                                    | [16 floats],                   // flat = COLUMN-major (simd)
                     "intrinsics": [fx, fy, cx, cy],                 // optional
-                    "timestamp": 1.23}]}                            // optional
+                    "timestamp": 1.23,                              // optional
+                    "session": 0}],                                 // optional: recording it belongs to
+        "unplaced": [{"image": "extra.jpg", "intrinsics": [...]}]}  // optional: photos without a pose
+
+A ``.splatcapture`` manifest lists photos without a pose in ``extraPhotos`` (image, width, height, focal).
 
 Frames are matched to images by basename (then by stem).
 """
@@ -35,6 +39,7 @@ class PriorFrame:
     c2w: np.ndarray  # OpenCV convention, 4x4
     intrinsics: Optional[np.ndarray] = None  # fx fy cx cy (pixels of the original image)
     timestamp: Optional[float] = None
+    session: int = 0         # a capture continued later: the recorded motion says nothing across the break
 
 
 def _parse_matrix(m, column_major_if_flat: bool = True) -> np.ndarray:
@@ -65,8 +70,18 @@ def load_priors(path: Path) -> List[PriorFrame]:
         if convention.lower() == "arkit":
             c2w = arkit_to_opencv_c2w(c2w)
         K = np.asarray(fr["intrinsics"], float) if fr.get("intrinsics") is not None else None
-        frames.append(PriorFrame(fr["image"], c2w, K, fr.get("timestamp")))
+        frames.append(PriorFrame(fr["image"], c2w, K, fr.get("timestamp"), int(fr.get("session") or 0)))
     return frames
+
+
+def load_unplaced(path: Path) -> List[PriorFrame]:
+    """Photos of a capture that have intrinsics but no pose (``c2w`` is None): see ``extra_photos.py``."""
+    data = json.loads(Path(path).read_text())
+    out = [PriorFrame(u["image"], None, np.asarray(u["intrinsics"], float)) for u in data.get("unplaced") or []]
+    for p in data.get("extraPhotos") or []:
+        f = float(p["focal"])
+        out.append(PriorFrame(p["image"], None, np.array([f, f, p["width"] / 2, p["height"] / 2], float)))
+    return out
 
 
 def match_priors(frames: List[PriorFrame], names: List[str]) -> Dict[str, PriorFrame]:

@@ -155,11 +155,29 @@ def import_capture(bundle: Path, dataset_dir: Path, progress: Progress = _noop) 
         kept.append(dict(f, image=f"images/{dst.name}"))
         if k % 25 == 0:
             progress((k + 1) / max(len(frames), 1), f"{k + 1}/{len(frames)} frames")
+    # photos added without a position (ultra-wide): splatprep places them among the others. Their names must differ
+    # from the scan's, which splatprep matches by name.
+    extras = []
+    for k, p in enumerate(man.get("extraPhotos") or []):
+        src = bundle / p["image"]
+        if not src.is_file():
+            continue
+        dst = out / f"extra_{k:06d}{src.suffix.lower()}"
+        if not dst.exists():
+            try:
+                dst.hardlink_to(src)
+            except OSError:
+                shutil.copy2(src, dst)
+        extras.append(dict(p, image=f"images/{dst.name}"))
     priors = dict(man, frames=kept)
+    if extras:
+        priors["extraPhotos"] = extras
+    else:
+        priors.pop("extraPhotos", None)
     priors.setdefault("format", "splatcapture")
     priors.setdefault("coordinateSystem", "arkit")
     (Path(dataset_dir) / "priors.json").write_text(json.dumps(priors, indent=1))
-    return {"images": len(kept), "hasLiDAR": bool(man.get("hasLiDAR"))}
+    return {"images": len(kept) + len(extras), "hasLiDAR": bool(man.get("hasLiDAR"))}
 
 
 def import_nerfstudio(transforms: Path, dataset_dir: Path, progress: Progress = _noop) -> Dict:

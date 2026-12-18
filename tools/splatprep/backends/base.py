@@ -67,10 +67,16 @@ class SfMContext:
     progress: StagedProgress
     device: str = "cpu"
     priors: Dict[str, PriorFrame] = field(default_factory=dict)
+    unplaced: Dict[str, PriorFrame] = field(default_factory=dict)   # intrinsics but no pose (added ultra-wide photos)
     masks_dir: Optional[Path] = None
     sky_masks_dir: Optional[Path] = None   # 255 = sky: no keypoints there (clouds move; the sky is at infinity)
     allow_matching_only: bool = False
     log_path: Optional[Path] = None
+
+    @property
+    def scanned(self) -> List[str]:
+        """The photos that should have a recorded pose."""
+        return [n for n in self.names if n not in self.unplaced]
 
     @property
     def paths(self) -> List[Path]:
@@ -235,12 +241,16 @@ class FeatureMatchBackend(Backend):
         ctx.progress.update("pairs", 0.0, "selecting image pairs")
         from ..prior_refine import lookat_pairs, refine_poses, use_prior_refine
 
-        refine = use_prior_refine(ctx.names, ctx.priors, ctx.request)
+        refine = use_prior_refine(ctx.scanned, ctx.priors, ctx.request)
         if refine:
             # Known poses (iPhone capture): refine them instead of solving — fewer pairs, no mapper, and every
             # frame keeps its own capture intrinsics (pinhole, per-frame).
             ctx.request = {**ctx.request, "singleCamera": False, "cameraModel": "pinhole"}
             pairs = lookat_pairs(prior_c2w, k=int(ctx.opt("refineNeighbors", 10)), window=int(ctx.opt("refineWindow", 4)))
+            if ctx.unplaced:
+                from ..extra_photos import extra_pairs
+
+                pairs += extra_pairs(prior_c2w, [i for i, n in enumerate(ctx.names) if n in ctx.unplaced])
             pinfo = {"strategy": "lookat", "resolved": "lookat", "numPairs": len(pairs)}
         rig = None
         gps_enu = None
@@ -321,7 +331,7 @@ class FeatureMatchBackend(Backend):
 
             cli = None if os.environ.get("SPLATPREP_REFINE_ENGINE") == "pycolmap" else find_executable("colmap")
             rec, rinfo = refine_poses(cli, db_path, ctx.image_dir, ctx.priors,
-                                      ctx.work_dir / "refine", ctx.log_path, ctx.progress.sub("mapping"))
+                                      ctx.work_dir / "refine", ctx.log_path, ctx.progress.sub("mapping"), unplaced=ctx.unplaced)
             info.update({"mapper": "prior-refine", "priorRefine": rinfo})
             return SfMOutput(rec, matching, info)
         if rig is not None:
@@ -509,7 +519,7 @@ def write_database(
     ids = []
     for i, name in enumerate(ctx.names):
         w, h = sizes[i]
-        prior = ctx.priors.get(name)
+        prior = ctx.priors.get(name) or ctx.unplaced.get(name)
         if rig is not None:
             # one camera per rig sensor (COLMAP rigs identify sensors by camera); the views' exact pinhole
             # intrinsics when SplatWork sent them

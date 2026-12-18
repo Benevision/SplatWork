@@ -19,6 +19,7 @@ from ..mapper import find_executable, pick_option, run_logged, run_mapper
 import re
 
 from .colmap_small import extraction_threads, max_side, restore_full_size, small_copies
+from ..images import image_size
 from ..pairs import select_pairs, write_pairs_txt
 from .base import Availability, Backend, SfMContext, SfMOutput, camera_model_name
 
@@ -90,7 +91,9 @@ class ColmapSiftBackend(Backend):
         cmd: List[str] = [colmap, "feature_extractor", "--database_path", str(db), "--image_path", str(img_dir)]
         cmd += ["--image_list_path", str(list_path)]
         cmd += ["--ImageReader.camera_model", camera_model_name(ctx.request)]
-        cmd += ["--ImageReader.single_camera", "1" if ctx.opt("singleCamera", True) else "0"]
+        # COLMAP stops at the second photo size of a "single camera" (a scan continued in another resolution, added photos)
+        one_size = len({image_size(p) for p in ctx.paths}) == 1
+        cmd += ["--ImageReader.single_camera", "1" if ctx.opt("singleCamera", True) and one_size else "0"]
         if mask_dir is not None:
             cmd += ["--ImageReader.mask_path", str(mask_dir)]
         for names, val in (
@@ -124,11 +127,15 @@ class ColmapSiftBackend(Backend):
         prior_c2w = {i: ctx.priors[nm].c2w for i, nm in enumerate(ctx.names) if nm in ctx.priors}
         from ..prior_refine import lookat_pairs, refine_poses, set_prior_cameras, use_prior_refine
 
-        if use_prior_refine(ctx.names, ctx.priors, ctx.request):
+        if use_prior_refine(ctx.scanned, ctx.priors, ctx.request):
             # Known poses (iPhone capture): refine them rather than solve from scratch — far fewer pairs,
             # no mapper. See prior_refine.py.
-            ncam = set_prior_cameras(db, ctx.names, ctx.priors)
+            ncam = set_prior_cameras(db, ctx.names, {**ctx.priors, **ctx.unplaced})
             pairs = lookat_pairs(prior_c2w, k=int(ctx.opt("refineNeighbors", 10)), window=int(ctx.opt("refineWindow", 4)))
+            if ctx.unplaced:
+                from ..extra_photos import extra_pairs
+
+                pairs += extra_pairs(prior_c2w, [i for i, nm in enumerate(ctx.names) if nm in ctx.unplaced])
             pairs_txt = ctx.work_dir / "pairs.txt"
             write_pairs_txt(pairs_txt, ctx.names, pairs)
             ctx.progress.update("pairs", 1.0, f"{len(pairs)} pairs from the capture poses ({ncam} cameras with capture intrinsics)")
@@ -141,7 +148,7 @@ class ColmapSiftBackend(Backend):
             ctx.progress.update("matching", 1.0, "matching done")
             ctx.progress.update("verification", 1.0, "verified by COLMAP")
             rec, info = refine_poses(colmap, db, ctx.image_dir, ctx.priors, ctx.work_dir / "refine", ctx.log_path,
-                                     ctx.progress.sub("mapping"))
+                                     ctx.progress.sub("mapping"), unplaced=ctx.unplaced)
             return SfMOutput(rec, None, {"backend": self.id, "mapper": "prior-refine", "matcher": "matches_importer",
                                          "pairs": {"strategy": "lookat", "numPairs": len(pairs)}, "priorRefine": info})
         has_ts = bool(ctx.priors) and all(ctx.priors.get(nm) is not None and ctx.priors[nm].timestamp is not None for nm in ctx.names)

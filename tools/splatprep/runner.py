@@ -44,7 +44,7 @@ from .export import export_dataset
 from .geometry import Sim3, robust_umeyama
 from .images import list_images
 from .models import get_backend
-from .priors import load_priors, match_priors
+from .priors import load_priors, load_unplaced, match_priors
 from .progress import StagedProgress, null_progress
 
 ProgressFn = Callable[[dict], None]
@@ -204,12 +204,13 @@ def run_sfm(req: dict, workdir: Path, progress: ProgressFn) -> dict:
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
-    priors = {}
+    priors, unplaced = {}, {}
     if req.get("priorPoses"):
         ppath = _resolve(workdir, req["priorPoses"])
         if ppath is None or not ppath.exists():
             raise RequestError(f"priorPoses not found: {req['priorPoses']}")
         priors = match_priors(load_priors(ppath), names)
+        unplaced = {n: f for n, f in match_priors(load_unplaced(ppath), names).items() if n not in priors}
     from .dense import options as dense_options
 
     dense = dense_options(req.get("dense"))
@@ -234,6 +235,7 @@ def run_sfm(req: dict, workdir: Path, progress: ProgressFn) -> dict:
         progress=sp,
         device=device,
         priors=priors,
+        unplaced=unplaced,
         masks_dir=_resolve(workdir, req.get("masksDir")),
         sky_masks_dir=_resolve(workdir, req.get("skyMasksDir")),
         allow_matching_only=allow_mo,
