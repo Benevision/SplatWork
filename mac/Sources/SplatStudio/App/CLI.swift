@@ -9,6 +9,8 @@ import Network
 ///   SplatStudio --convert <in.ply|spz|splat> <out.ply|spz|splat> [--sh N]
 ///   SplatStudio --info <file>                           Print splat statistics
 ///   SplatStudio --serve-worker [--port 7879] [--name N] Headless "act as a worker" (training jobs from iPhones / Macs)
+///   SplatStudio --receive-captures <inbox dir> [--port 7879] [--temp <dir>] [--reserve-mb 1024]
+///                                                       Headless iPhone Inbox without a pairing code (for testing)
 enum CLI {
     static func runIfRequested() {
         let a = CommandLine.arguments
@@ -34,6 +36,19 @@ enum CLI {
                                     handler: { r in print("\(r.method) \(r.path)"); fflush(stdout); return e.handle(r) })
             server.start()
             print("Serving \"\(name)\" (\(e.gpuName)) on port \(port); Ctrl-C to stop"); fflush(stdout)
+            withExtendedLifetime(server) { dispatchMain() }
+        }
+        if let inbox = value("--receive-captures") {
+            var cfg = CaptureHTTPServer.Config(name: "SplatWork test", inbox: URL(fileURLWithPath: inbox, isDirectory: true), pairingCode: "", requirePairing: false)
+            if let t = value("--temp") { cfg.tempDir = URL(fileURLWithPath: t, isDirectory: true) }
+            if let mb = value("--reserve-mb").flatMap(Int64.init) { cfg.reserveBytes = mb << 20 }
+            let server = CaptureHTTPServer(config: cfg)
+            server.events = { ev in
+                if case .transfer = ev { return }
+                print(ev); fflush(stdout)
+            }
+            do { try server.start(port: value("--port").flatMap(UInt16.init) ?? CaptureReceiver.defaultPort) }
+            catch { print("error: \(error.localizedDescription)"); exit(1) }
             withExtendedLifetime(server) { dispatchMain() }
         }
         if a.contains("--update-check") {

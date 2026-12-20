@@ -216,7 +216,7 @@ final class MaskServerClient: @unchecked Sendable {
     func segment(image: URL, points: [[Double]]) async throws -> URL {
         let req: [String: Any] = ["image": image.path, "points": points]
         let line = try JSONSerialization.data(withJSONObject: req) + Data("\n".utf8)
-        input.fileHandleForWriting.write(line)
+        try input.fileHandleForWriting.write(contentsOf: line)
         let reply: [String: Any] = try await Task.detached { [self] in
             while true {
                 if let r = self.nextLine() {

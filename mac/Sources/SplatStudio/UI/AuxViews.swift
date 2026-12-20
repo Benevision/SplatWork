@@ -46,6 +46,13 @@ struct InboxView: View {
             ForEach(Array(receiver.transfers.values)) { t in
                 HStack { Text("Receiving \(t.name)…"); if let f = t.fraction { ProgressView(value: f) } else { ProgressView().controlSize(.small) } }
             }
+            if let e = receiver.lastError {
+                HStack(alignment: .firstTextBaseline) {
+                    Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).textSelection(.enabled)
+                    Spacer()
+                    Button("Dismiss") { receiver.dismissError() }.controlSize(.small)
+                }
+            }
             if receiver.received.isEmpty {
                 ContentUnavailableView("No captures yet", systemImage: "iphone.radiowaves.left.and.right",
                                        description: Text("On your iPhone open SplatWork Capture → Library → Send to Mac."))

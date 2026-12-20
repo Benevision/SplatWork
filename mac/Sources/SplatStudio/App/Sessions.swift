@@ -1020,7 +1020,8 @@ final class PrepSession: Identifiable {
         log.append(line)
         guard let url = logFile, let data = (Self.dayClock.string(from: Date()) + " " + line + "\n").data(using: .utf8) else { return }
         if let h = try? FileHandle(forWritingTo: url) {
-            h.seekToEndOfFile(); h.write(data); try? h.close()
+            // Not `write(_:)`: that one ends the app when the disk is full.
+            _ = try? h.seekToEnd(); try? h.write(contentsOf: data); try? h.close()
         } else {
             try? data.write(to: url)
         }

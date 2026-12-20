@@ -27,6 +27,11 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 - **Fixed: importing an iPhone capture crashed after its last photo** when the capture had no ultra-wide photos added to it, which is
   every ordinary capture. Only in developer builds since 2026-12-18 and in SplatWork Capture built from them.
 
+- **Fixed: SplatWork on the Mac quit when its disk filled up while a capture was arriving from the iPhone.** It now refuses a
+  capture that won't fit before anything is sent, with the space needed and the space free, and if the disk fills up on the
+  way it stops, removes the unfinished file and says why, on the phone and in the Inbox. Unfinished files left by earlier
+  crashes are removed the next time it starts receiving. A full disk while preparing a project no longer ends the app through its log file.
+
 - **Stereo captures are solved correctly.** The Mac put the ultra-wide lens on the wrong side of the wide one, ignored the
   phone's factory lens values, and got the scene's size wrong. Measured on a bedroom against its LiDAR scan: the room came out
   5.4 times too large with 52 of 92 checked photos within 10 cm of their true place; now it is within 3 % of its real size with all

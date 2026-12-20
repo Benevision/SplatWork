@@ -306,6 +306,7 @@ Update this table whenever an issue is touched. "Fixes so far" is there so the n
 | R1 | Memory exhaustion | 5 incidents incl. two kernel panics | 5 local guards | Open: one budget (milestone 4) |
 | R2 | GPU slots, queueing, migration | 7 releases in 3 days; a job queued for ever beside an idle GPU (fixed 1.7.15) | 1.7.3 – 1.7.15 | Works on the RTX 4080 + 610M (migration confirmed 2026-11-17); needs the soak test |
 | R3 | Uploads | 400 above 16 batches; single 20 GB POST on the worker | resumable batches, compose fix | Open: one transfer path |
+| R6 | A full disk ends the app or leaves files behind | Mac, 2026-12-20: 6.6 GB into an iPhone capture the disk filled; `FileHandle.write(_:)` raises an Objective-C exception Swift can't catch, so SplatWork quit and left the file | Capture receiver: space checked first (`507`), `write(contentsOf:)`, leftovers removed; same call replaced in the prepare log and mask editor. Checked on a 200 MB disk: five cases, no crash, nothing left behind | Solved for receiving on the Mac. Open: no space check before preparing or training; SplatWork for Linux reports a full disk but doesn't check first |
 | R4 | Cancelled multi-device run leaves photos on workers | STATUS.md | — | Open |
 | R5 | The integrated Radeon 610M is about 60× slower than the RTX 4080 for training | 0.9 steps/s | "slow slot" + migration | Keep it for decode / processing; training only by choice |
 | S1 | Security findings | 55 found, about 50 open; F1 high | 5 fixed | Open (milestones 1, 5, 7) |

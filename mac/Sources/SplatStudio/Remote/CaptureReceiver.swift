@@ -44,8 +44,9 @@ final class CaptureReceiver {
     /// Most recent first.
     private(set) var received: [ReceivedCapture] = []
     private(set) var transfers: [UUID: CaptureTransfer] = [:]
-    /// Last rejected upload (e.g. wrong pairing code), for UI feedback.
+    /// Why the last upload was refused or failed (wrong pairing code, not enough disk space, …).
     private(set) var lastError: String?
+    func dismissError() { lastError = nil }
 
     /// Where bundles are unpacked. Default: `~/Library/Application Support/SplatStudio/Inbox`.
     var inbox: URL { didSet { server.config.inbox = inbox; loadExisting() } }
@@ -151,10 +152,13 @@ final class CaptureReceiver {
         switch ev {
         case .listening(let p): state = .listening(port: p); listeningPort = p
         case .failed(let e): state = .failed(e)
-        case .transfer(let t): transfers[t.id] = t
+        case .transfer(let t):
+            if transfers[t.id] == nil { lastError = nil }
+            transfers[t.id] = t
         case .transferEnded(let id): transfers.removeValue(forKey: id)
         case .saved(let c):
             received.insert(c, at: 0)
+            lastError = nil
             onCapture?(c)
         case .rejected(let msg): lastError = msg
         }
@@ -163,7 +167,13 @@ final class CaptureReceiver {
 
 /// The HTTP/1.1 server behind `CaptureReceiver` (thread-safe; runs on its own queue).
 final class CaptureHTTPServer: @unchecked Sendable {
-    struct Config: Sendable { var name: String; var inbox: URL; var pairingCode: String; var requirePairing: Bool }
+    struct Config: Sendable {
+        var name: String; var inbox: URL; var pairingCode: String; var requirePairing: Bool
+        /// Where uploads are written before they are unpacked into the inbox.
+        var tempDir: URL = FileManager.default.temporaryDirectory
+        /// Space an upload must leave free.
+        var reserveBytes: Int64 = 1 << 30
+    }
     enum Event: Sendable {
         case listening(UInt16), failed(String)
         case transfer(CaptureTransfer), transferEnded(UUID)
@@ -188,6 +198,8 @@ final class CaptureHTTPServer: @unchecked Sendable {
     var port: UInt16? { listener?.port?.rawValue }
 
     func start(port: UInt16) throws {
+        let cfg = config
+        DispatchQueue.global(qos: .utility).async { Self.removeLeftovers(cfg) }
         do { try startListener(port: port) } catch where port != 0 { try startListener(port: 0) }
     }
 
@@ -224,6 +236,39 @@ final class CaptureHTTPServer: @unchecked Sendable {
 
     func stop() { listener?.cancel(); listener = nil }
 
+    // MARK: Disk space
+
+    /// Why a capture of `length` bytes won't fit, or nil when it will. The zip and its unpacked copy exist side
+    /// by side for a moment, and photos hardly compress, so it takes twice the size of the upload.
+    func shortage(for length: Int64) -> String? {
+        let cfg = config
+        let sameVolume = DiskSpace.volume(of: cfg.tempDir) == DiskSpace.volume(of: cfg.inbox)
+        let needed = length * (sameVolume ? 2 : 1) + cfg.reserveBytes
+        for dir in sameVolume ? [cfg.inbox] : [cfg.tempDir, cfg.inbox] {
+            guard let free = DiskSpace.free(at: dir), free < needed else { continue }
+            func size(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
+            return "not enough disk space. Receiving it takes \(size(needed)) and \(size(free)) is free. Free up space on this computer, then send it again."
+        }
+        return nil
+    }
+
+    static let diskFull = "the disk filled up before the whole capture was saved. Free up space on this computer, then send it again."
+
+    /// Uploads cut short by a crash or a force quit. Another copy of SplatWork may be receiving right now, so only
+    /// files nobody has written to for a while are removed.
+    static func removeLeftovers(_ cfg: Config) {
+        let fm = FileManager.default
+        func clean(_ dir: URL, idle: TimeInterval, _ match: (String) -> Bool) {
+            for u in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] where match(u.lastPathComponent) {
+                guard let d = try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                      Date().timeIntervalSince(d) > idle else { continue }
+                try? fm.removeItem(at: u)
+            }
+        }
+        clean(cfg.tempDir, idle: 3600) { $0.hasPrefix("splatcapture-") && $0.hasSuffix(".zip") }
+        clean(cfg.inbox, idle: 24 * 3600) { $0.hasPrefix(".incoming-") }
+    }
+
     // MARK: Routing
 
     struct Request {
@@ -252,6 +297,9 @@ final class CaptureHTTPServer: @unchecked Sendable {
                 let saved = try await save(zip: body, name: rawName, inbox: cfg.inbox)
                 events?(.saved(ReceivedCapture(url: saved, name: saved.deletingPathExtension().lastPathComponent, receivedAt: Date(), bytes: r.bodyBytes, sender: r.peer)))
                 return Response(status: 200, json: ["ok": true, "savedAs": saved.lastPathComponent])
+            } catch where DiskSpace.isFull(error) {
+                events?(.rejected("“\(rawName)” wasn’t received: \(Self.diskFull)"))
+                return Response(status: 507, json: ["error": Self.diskFull])
             } catch {
                 events?(.rejected("Could not unpack capture: \(error.localizedDescription)"))
                 return Response(status: 400, json: ["error": "could not unpack capture: \(error.localizedDescription)"])
@@ -300,6 +348,9 @@ final class CaptureHTTPServer: @unchecked Sendable {
 /// One HTTP/1.1 connection: parses the request head, streams the body (Content-Length or chunked) to a
 /// temp file, routes it, writes the response, then serves further keep-alive requests.
 private final class HTTPConnection: @unchecked Sendable {
+    /// How the body ended: all of it saved, the sender went away (or broke the protocol), or it couldn't be written.
+    enum BodyEnd { case complete, dropped, writeFailed(Error) }
+
     let c: NWConnection
     let server: CaptureHTTPServer
     var buffer = Data()
@@ -363,13 +414,19 @@ private final class HTTPConnection: @unchecked Sendable {
         let method = String(parts[0]), path = String(parts[1])
         let chunked = headers["transfer-encoding"]?.lowercased().contains("chunked") == true
         let length = Int64(headers["content-length"] ?? "") ?? 0
-        if length > server.maxBodyBytes { respond(413, ["error": "body too large"], keepAlive: false); return }
+        if length > server.maxBodyBytes { refuse(413, "body too large"); return }
         // Reject unauthorised uploads before receiving gigabytes.
         let cfg = server.config
         if method == "POST", path.hasPrefix("/v1/captures"), cfg.requirePairing,
            headers["x-pairing-code"]?.trimmingCharacters(in: .whitespaces) != cfg.pairingCode {
             server.events?(.rejected("Upload from \(peer ?? "?") rejected: wrong or missing pairing code"))
-            respond(403, ["error": "pairing code required or incorrect"], keepAlive: false)
+            refuse(403, "pairing code required or incorrect")
+            return
+        }
+        let name = headers["x-capture-name"].flatMap { $0.removingPercentEncoding } ?? "Capture"
+        if length > 0, let why = server.shortage(for: length) {
+            server.events?(.rejected("“\(name)” wasn’t received: \(why)"))
+            refuse(507, why)
             return
         }
         if headers["expect"]?.lowercased() == "100-continue" {
@@ -378,75 +435,87 @@ private final class HTTPConnection: @unchecked Sendable {
         var req = CaptureHTTPServer.Request(method: method, path: path, headers: headers, body: nil, bodyBytes: 0, peer: peer)
         guard length > 0 || chunked else { dispatch(req, keepAlive: keepAlive); return }
 
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("splatcapture-\(UUID().uuidString).zip")
+        let tmp = cfg.tempDir.appendingPathComponent("splatcapture-\(UUID().uuidString).zip")
         FileManager.default.createFile(atPath: tmp.path, contents: nil)
-        guard let fh = try? FileHandle(forWritingTo: tmp) else { respond(500, ["error": "cannot create temp file"], keepAlive: false); return }
+        guard let fh = try? FileHandle(forWritingTo: tmp) else { refuse(500, "cannot create temp file"); return }
         let tid = UUID()
-        let name = headers["x-capture-name"].flatMap { $0.removingPercentEncoding } ?? "Capture"
         var transfer = CaptureTransfer(id: tid, name: name, sender: peer, received: 0, expected: chunked ? nil : length)
         var lastReport = Date.distantPast
         let report: (Int64) -> Void = { [weak self] n in
             transfer.received = n
             if Date().timeIntervalSince(lastReport) > 0.25 { lastReport = Date(); self?.server.events?(.transfer(transfer)) }
         }
-        let finish: (Bool, Int64) -> Void = { [weak self] ok, total in
+        let finish: (BodyEnd, Int64) -> Void = { [weak self] end, total in
             try? fh.close()
             guard let self else { try? FileManager.default.removeItem(at: tmp); return }
             self.server.events?(.transferEnded(tid))
-            guard ok else { try? FileManager.default.removeItem(at: tmp); self.close(); return }
-            req.body = tmp; req.bodyBytes = total
-            self.dispatch(req, keepAlive: keepAlive, cleanup: tmp)
+            switch end {
+            case .complete:
+                req.body = tmp; req.bodyBytes = total
+                self.dispatch(req, keepAlive: keepAlive, cleanup: tmp)
+            case .dropped:
+                try? FileManager.default.removeItem(at: tmp)
+                self.close()
+            case .writeFailed(let error):
+                try? FileManager.default.removeItem(at: tmp)
+                let full = DiskSpace.isFull(error)
+                let why = full ? CaptureHTTPServer.diskFull : "it couldn’t be saved: \(error.localizedDescription)"
+                self.server.events?(.rejected("“\(name)” wasn’t received: \(why)"))
+                self.refuse(full ? 507 : 500, why)
+            }
         }
         server.events?(.transfer(transfer))
         if chunked { readChunked(fh, total: 0, report: report, finish: finish) }
         else { readBody(fh, remaining: length, total: 0, report: report, finish: finish) }
     }
 
-    private func readBody(_ fh: FileHandle, remaining: Int64, total: Int64, report: @escaping (Int64) -> Void, finish: @escaping (Bool, Int64) -> Void) {
+    // Bodies are written with `write(contentsOf:)`, never `write(_:)`: the latter raises an Objective-C exception when
+    // the disk is full, which Swift can't catch, so it ends the app.
+    private func readBody(_ fh: FileHandle, remaining: Int64, total: Int64, report: @escaping (Int64) -> Void, finish: @escaping (BodyEnd, Int64) -> Void) {
         var remaining = remaining, total = total
         if !buffer.isEmpty {
             let n = Int(min(Int64(buffer.count), remaining))
-            fh.write(buffer.prefix(n))
+            do { try fh.write(contentsOf: buffer.prefix(n)) } catch { finish(.writeFailed(error), total); return }
             buffer.removeFirst(n)
             remaining -= Int64(n); total += Int64(n)
             report(total)
         }
-        if remaining == 0 { finish(true, total); return }
+        if remaining == 0 { finish(.complete, total); return }
         receive { [weak self] d, done in
             guard let self else { return }
             if let d, !d.isEmpty { self.buffer.append(d) }
-            if done && self.buffer.isEmpty { finish(false, total); return }
+            if done && self.buffer.isEmpty { finish(.dropped, total); return }
             self.readBody(fh, remaining: remaining, total: total, report: report, finish: finish)
         }
     }
 
     /// Chunked transfer decoding (streams chunks to the file).
-    private func readChunked(_ fh: FileHandle, total: Int64, report: @escaping (Int64) -> Void, finish: @escaping (Bool, Int64) -> Void) {
+    private func readChunked(_ fh: FileHandle, total: Int64, report: @escaping (Int64) -> Void, finish: @escaping (BodyEnd, Int64) -> Void) {
         var total = total
         while true {
             guard let crlf = buffer.range(of: Data("\r\n".utf8)) else { break }
             let sizeLine = String(decoding: buffer[buffer.startIndex..<crlf.lowerBound], as: UTF8.self)
-            guard let size = Int(sizeLine.split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? "", radix: 16) else { finish(false, total); return }
+            guard let size = Int(sizeLine.split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? "", radix: 16) else { finish(.dropped, total); return }
             let needed = (crlf.upperBound - buffer.startIndex) + size + 2
             if size == 0 {
                 // Trailer section ends with an empty line.
                 if let end = buffer.range(of: Data("\r\n\r\n".utf8), in: (crlf.lowerBound)..<buffer.endIndex) {
-                    buffer.removeSubrange(buffer.startIndex..<end.upperBound); finish(true, total); return
+                    buffer.removeSubrange(buffer.startIndex..<end.upperBound); finish(.complete, total); return
                 }
-                if buffer.count >= needed { buffer.removeFirst(needed); finish(true, total); return }
+                if buffer.count >= needed { buffer.removeFirst(needed); finish(.complete, total); return }
                 break
             }
             guard buffer.count >= needed else { break }
             let start = crlf.upperBound
-            fh.write(buffer[start..<(start + size)])
+            do { try fh.write(contentsOf: buffer[start..<(start + size)]) } catch { finish(.writeFailed(error), total); return }
             buffer.removeFirst(needed)
             total += Int64(size)
-            if total > server.maxBodyBytes { finish(false, total); return }
+            if total > server.maxBodyBytes { finish(.dropped, total); return }
             report(total)
         }
         receive { [weak self] d, done in
             guard let self else { return }
-            if let d, !d.isEmpty { self.buffer.append(d) } else if done { finish(false, total); return }
+            if let d, !d.isEmpty { self.buffer.append(d) } else if done { finish(.dropped, total); return }
             self.readChunked(fh, total: total, report: report, finish: finish)
         }
     }
@@ -460,16 +529,34 @@ private final class HTTPConnection: @unchecked Sendable {
         }
     }
 
-    private func respond(_ status: Int, _ json: [String: Any], keepAlive: Bool) {
+    /// Answers while the sender may still be in the middle of its upload. Closing straight away would reset the
+    /// connection and the sender would see a network error instead of the reason, so what it still sends is read
+    /// and thrown away until it hangs up (10 s at most).
+    private func refuse(_ status: Int, _ why: String) {
+        buffer.removeAll()
+        respond(status, ["error": why], keepAlive: false, drain: true)
+    }
+
+    private func drain() {
+        receive { [weak self] _, done in
+            guard let self else { return }
+            if done { self.close() } else { self.drain() }
+        }
+    }
+
+    private func respond(_ status: Int, _ json: [String: Any], keepAlive: Bool, drain: Bool = false) {
         let body = (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data("{}".utf8)
         let reason = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
-                      413: "Payload Too Large", 431: "Request Header Fields Too Large", 500: "Internal Server Error"][status] ?? "Status"
+                      413: "Payload Too Large", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 507: "Insufficient Storage"][status] ?? "Status"
         var head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n"
         head += keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n"
         var out = Data(head.utf8); out.append(body)
         c.send(content: out, completion: .contentProcessed { [weak self] _ in
             guard let self else { return }
-            if keepAlive { self.readHead() } else { self.close() }
+            if keepAlive { self.readHead() } else if drain {
+                self.queue.asyncAfter(deadline: .now() + 10) { [weak self] in self?.close() }
+                self.drain()
+            } else { self.close() }
         })
     }
 }

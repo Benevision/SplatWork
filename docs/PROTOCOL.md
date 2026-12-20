@@ -501,6 +501,8 @@ SplatWork listens (while the app is open and "Receive from iPhone" is enabled) a
 
 Pairing: the Mac shows a 6-digit code in its "Receive from iPhone" panel. If "Require pairing code" is on, uploads without the matching code get `403`.
 
+Disk space: a receiver that can't store the capture answers `507` with the reason in `error`. The Mac checks `Content-Length` first (it needs twice that, plus 1 GB) and may answer before the body has arrived; it keeps reading for up to 10 s so the sender gets the answer.
+
 ---
 
 ## 6. Processing toolkit (`splatprep`) and processing jobs

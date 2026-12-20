@@ -563,6 +563,30 @@ enum ProcessUtil {
 
 /// Zip helpers built on `/usr/bin/ditto` (preserves the directory as the single top-level entry). On iOS
 /// (no ditto) the pure-Swift ZipWriter (stored entries) / ZipReader (stored + deflate) from the iPhone app.
+enum DiskSpace {
+    /// Bytes that can be written at `url` (an existing folder), counting what macOS clears by itself when asked. nil = unknown.
+    static func free(at url: URL) -> Int64? {
+        guard let v = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+        else { return nil }
+        // The "important usage" figure is 0 on volumes that don't support it.
+        let figures = [v.volumeAvailableCapacity.map(Int64.init), v.volumeAvailableCapacityForImportantUsage].compactMap { $0 }
+        return figures.max()
+    }
+
+    static func volume(of url: URL) -> Int? {
+        ((try? FileManager.default.attributesOfFileSystem(forPath: url.path))?[.systemNumber] as? NSNumber)?.intValue
+    }
+
+    /// Whether `error` (or what caused it, or a tool's message) is a full disk.
+    static func isFull(_ error: Error) -> Bool {
+        let e = error as NSError
+        if e.domain == NSPOSIXErrorDomain, [Int(ENOSPC), Int(EDQUOT)].contains(e.code) { return true }
+        if e.domain == NSCocoaErrorDomain, e.code == NSFileWriteOutOfSpaceError { return true }
+        if let u = e.userInfo[NSUnderlyingErrorKey] as? Error, isFull(u) { return true }
+        return e.localizedDescription.contains("No space left on device")
+    }
+}
+
 enum ZipUtil {
     /// `ditto -c -k --keepParent <dir> <zip>`
     static func zip(directory: URL, to zip: URL) async throws {
