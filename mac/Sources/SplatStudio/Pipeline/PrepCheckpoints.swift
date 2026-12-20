@@ -233,7 +233,10 @@ struct PrepCheckpoints: Sendable {
         case .video360: parts += [canonicalJSON(o.video), canonicalJSON(o.equirect)]
         case .photos360: parts += [canonicalJSON(o.equirect), canonicalJSON(o.photos.encoding)]
         case .stereoVideo: parts += [canonicalJSON(o.video), canonicalJSON(o.stereo)]
-        case .captureBundle: parts.append(canonicalJSON(o.capture))
+        case .captureBundle(let u):
+            parts.append(canonicalJSON(o.capture))
+            // until 2026-12-18 the lens offset was read the wrong way round (Q14): don't reuse those frames and cameras
+            if StereoCaptureIngest.isStereoBundle(u) { parts.append("stereo rig v2") }
         case .colmap, .nerfstudio: parts.append(canonicalJSON(o.importing))
         }
         return hash(parts)

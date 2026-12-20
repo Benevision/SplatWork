@@ -533,7 +533,10 @@ and the worker exposes the same request over HTTP. A **ProcessingRequest**:
                                          // → rig pairs (next frame: directions ≤ 50° apart; up to rigWindow (3)
                                          // frames on: same direction; rigLoopPairs (2) retrieval pairs per view),
                                          // then COLMAP rig mapping of whole frames (global unless mapper is
-                                         // colmap/pycolmap); useRig: false maps the views independently
+                                         // colmap/pycolmap); useRig: false maps the views independently.
+                                         // Lenses that sit apart: {"R": R, "t": [x, y, z] (centre in metres),
+                                         // "K": [fx, fy, cx, cy] (optional factory lens values)} instead of R;
+                                         // the solve is then put in metres from the lens pairs (stats.metricRig)
   "skyMasksDir": "splatprep-sky/masks",  // optional sky masks (255 = sky): no keypoints on the sky
   "priorPoses": "priors.json",           // optional: ARKit / known poses used as priors
   "priorMode": "auto" | "refine" | "solve", // auto: refine when ≥ 90 % of images have prior poses + intrinsics —
@@ -657,7 +660,7 @@ through the dual-wide virtual camera (constituent photo delivery), with each pho
       { "id": "wide", "kind": "rgb", "width": 4032, "height": 3024,
         "intrinsics": [fx, fy, cx, cy],         // saved-image pixels, from AVCameraCalibrationData
         "extrinsics": [12 floats] },            // AVCameraCalibrationData.extrinsicMatrix, 3×4 row-major [R | t],
-      { "id": "ultrawide", … }                  //   t in millimetres, camera from the device's reference camera
+      { "id": "ultrawide", … }                  //   t in millimetres: the camera's pose in the reference camera's frame
     ],
     "baseline": 0.0135                          // metres between the lenses (informative)
   },
@@ -676,8 +679,8 @@ through the dual-wide virtual camera (constituent photo delivery), with each pho
 Photos are stored in sensor orientation (no EXIF rotation), so calibration and depth line up with the pixels.
 
 SplatWork on the Mac (`StereoCaptureIngest`) turns a pair into a rig group: the wide camera is the rig frame and the
-ultra-wide sits at `rig_from_cam = R_w R_uᵀ`, centre `t_w − R_w R_uᵀ t_u` (metres). It is used only when the
+ultra-wide sits at `rig_from_cam = R_wᵀ R_u`, centre `R_wᵀ (t_u − t_w)` (metres). It is used only when the
 lenses are 5–60 mm apart and turned less than 5°; otherwise the two lenses are solved as separate cameras. Each lens
-gets its own camera (`cameraGroups`), the splatprep request carries the rig as `multiview` groups with `{"R", "t"}`
-views, and the solved scene is in metres. A depth map whose extrinsics match the wide camera is resampled onto the
+gets its own camera (`cameraGroups`), the splatprep request carries the rig as `multiview` groups with `{"R", "t", "K"}`
+views (`K` = the photo's factory `[fx, fy, cx, cy]`), and the solved scene is in metres. A depth map whose extrinsics match the wide camera is resampled onto the
 wide photo (quarter resolution) as the frame's depth.

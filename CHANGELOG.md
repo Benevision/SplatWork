@@ -27,6 +27,11 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 - **Fixed: importing an iPhone capture crashed after its last photo** when the capture had no ultra-wide photos added to it, which is
   every ordinary capture. Only in developer builds since 2026-12-18 and in SplatWork Capture built from them.
 
+- **Stereo captures are solved correctly.** The Mac put the ultra-wide lens on the wrong side of the wide one, ignored the
+  phone's factory lens values, and got the scene's size wrong. Measured on a bedroom against its LiDAR scan: the room came out
+  5.4 times too large with 52 of 92 checked photos within 10 cm of their true place; now it is within 3 % of its real size with all
+  94 within 3 cm. The captures themselves are fine: prepare older stereo projects again and retrain them.
+
 - **Steadier camera positions for iPhone captures.** "Refine capture poses" now uses SplatWork's own solver instead of
   COLMAP's bundle adjuster, which ignored the phone's recorded path and could throw single cameras up to 27 cm off. The
   new one holds cameras to the recorded path, ignores wrong matches, lets photos with few matches follow their

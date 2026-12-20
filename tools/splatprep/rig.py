@@ -22,7 +22,9 @@ z forward — times R gives the direction in the 360° frame).
 Sensors with a baseline (stereo pairs, SplatWork for Linux ≥ 1.4.0): a group value may instead be
 ``{"R": R, "t": [x, y, z]}`` — ``t`` is the camera centre in the rig frame (metres; the rig frame of a stereo pair
 is the left eye). Sensors are then told apart by rotation *and* centre, views of the same frame are paired with
-each other (they have parallax), and the rig config carries the translations, so the mapper solves in metres.
+each other (they have parallax), the rig config carries the translations, and the solve is put in metres afterwards
+(rig_scale.py; the mappers alone return an arbitrary size). ``"K": [fx, fy, cx, cy]`` adds the photo's factory lens
+values (pixels of the image sent, undistorted): each sensor then starts from the median of its photos.
 """
 from __future__ import annotations
 
@@ -46,6 +48,7 @@ class RigLayout:
     intrinsics: Optional[List[float]] = None
     db_names: List[str] = field(default_factory=list)   # "sNN/FFFFFF.ext" names used in the database / image tree
     centres: List[np.ndarray] = field(default_factory=list)   # per sensor: camera centre in the rig frame (m)
+    lenses: Dict[int, List[float]] = field(default_factory=dict)   # per sensor: factory fx, fy, cx, cy
 
     def centre(self, s: int) -> np.ndarray:
         return self.centres[s] if self.centres else np.zeros(3)
@@ -80,6 +83,7 @@ def parse_rig(request: dict, names: Sequence[str]) -> Optional[RigLayout]:
     index = {Path(n).name: i for i, n in enumerate(names)}
     sensors: List[np.ndarray] = []
     centres: List[np.ndarray] = []
+    lenses: Dict[int, List[List[float]]] = {}
     sensor = [-1] * len(names)
     frame = [-1] * len(names)
     f = 0
@@ -89,7 +93,9 @@ def parse_rig(request: dict, names: Sequence[str]) -> Optional[RigLayout]:
             i = index.get(Path(img).name)
             if i is None:
                 continue
+            K = None
             if isinstance(R, dict):
+                K = R.get("K")
                 c = np.asarray(R.get("t") or [0.0, 0.0, 0.0], np.float64).reshape(3)
                 R = R.get("R")
             else:
@@ -102,6 +108,8 @@ def parse_rig(request: dict, names: Sequence[str]) -> Optional[RigLayout]:
                 centres.append(c)
                 s = len(sensors) - 1
             sensor[i], frame[i] = s, f
+            if K and len(K) == 4:
+                lenses.setdefault(s, []).append([float(v) for v in K])
             used = True
         f += used
     covered = sum(1 for s in sensor if s >= 0)
@@ -115,6 +123,7 @@ def parse_rig(request: dict, names: Sequence[str]) -> Optional[RigLayout]:
     lay = RigLayout(list(names), sensor, frame, sensors,
                     [float(v) for v in rig["intrinsics"]] if rig.get("intrinsics") else None)
     lay.centres = centres
+    lay.lenses = {s: [float(v) for v in np.median(np.asarray(k), axis=0)] for s, k in lenses.items()}
     lay.db_names = [f"s{sensor[i]:02d}/{frame[i]:06d}{ext[i]}" for i in range(len(names))]
     return lay
 

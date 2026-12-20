@@ -471,11 +471,8 @@ private final class Recording: @unchecked Sendable {
         let ss = ["wide", "ultrawide"].compactMap { sensors[$0] }
         var baseline: Float?
         if let a = sensors["wide"]?.extrinsics, let b = sensors["ultrawide"]?.extrinsics, a.count == 12, b.count == 12 {
-            // camera centres in the reference frame: c = −Rᵀ t (mm)
-            func centre(_ e: [Float]) -> SIMD3<Float> {
-                let R = simd_float3x3(rows: [SIMD3(e[0], e[1], e[2]), SIMD3(e[4], e[5], e[6]), SIMD3(e[8], e[9], e[10])])
-                return -(R.transpose * SIMD3(e[3], e[7], e[11]))
-            }
+            // the matrix is the camera's pose in the reference frame, so t is where the lens sits (mm)
+            func centre(_ e: [Float]) -> SIMD3<Float> { SIMD3(e[3], e[7], e[11]) }
             baseline = simd_length(centre(a) - centre(b)) / 1000
         }
         let w = sensors["wide"]

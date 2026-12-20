@@ -105,17 +105,21 @@ struct ProcessingRequest: Codable, Hashable, Sendable {
     /// A rig view: a bare rotation (shared optical centre), or rotation + centre.
     enum RigView: Codable, Hashable, Sendable {
         case rotation([[Float]])
-        case pose(R: [[Float]], t: [Float])
-        private enum K: String, CodingKey { case R, t }
+        /// `K`: the photo's factory lens values (fx, fy, cx, cy in pixels), when known.
+        case pose(R: [[Float]], t: [Float], K: [Float]? = nil)
+        private enum Keys: String, CodingKey { case R, t, K }
         init(from d: Decoder) throws {
             if let m = try? d.singleValueContainer().decode([[Float]].self) { self = .rotation(m); return }
-            let c = try d.container(keyedBy: K.self)
-            self = .pose(R: try c.decode([[Float]].self, forKey: .R), t: try c.decode([Float].self, forKey: .t))
+            let c = try d.container(keyedBy: Keys.self)
+            self = .pose(R: try c.decode([[Float]].self, forKey: .R), t: try c.decode([Float].self, forKey: .t),
+                         K: try c.decodeIfPresent([Float].self, forKey: .K))
         }
         func encode(to e: Encoder) throws {
             switch self {
             case .rotation(let m): var c = e.singleValueContainer(); try c.encode(m)
-            case .pose(let R, let t): var c = e.container(keyedBy: K.self); try c.encode(R, forKey: .R); try c.encode(t, forKey: .t)
+            case .pose(let R, let t, let k):
+                var c = e.container(keyedBy: Keys.self)
+                try c.encode(R, forKey: .R); try c.encode(t, forKey: .t); try c.encodeIfPresent(k, forKey: .K)
             }
         }
     }
@@ -306,7 +310,11 @@ struct SplatPrepPoseSolver: PoseSolver {
             var groups: [Int: [String: ProcessingRequest.RigView]] = [:]
             for f in frames.frames {
                 guard let g = f.group, let R = f.rotationToRig else { continue }
-                groups[g, default: [:]][(f.image as NSString).lastPathComponent] = f.rigCentre.map { .pose(R: R, t: $0) } ?? .rotation(R)
+                groups[g, default: [:]][(f.image as NSString).lastPathComponent] = f.rigCentre.map { c in
+                    // the lens values only as a set: an EXIF focal length has no optical centre
+                    let k: [Float]? = if let fp = f.focalPx, let cx = f.cx, let cy = f.cy { [fp, fp, cx, cy] } else { nil }
+                    return .pose(R: R, t: c, K: k)
+                } ?? .rotation(R)
             }
             if frames.frames.contains(where: { $0.rigCentre != nil }) {
                 // lenses with a baseline (iPhone wide + ultra-wide): each lens its own camera, also if the mapper

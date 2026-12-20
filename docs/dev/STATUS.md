@@ -51,9 +51,9 @@ Not covered by automated tests: CUDA training on real NVIDIA GPUs (done by hand 
   densification still round-trips through the CPU. It isn't in the Windows app yet.
 - The Mac's time left for a block run assumes one block at a time per device, so it reads high when a worker trains
   several blocks at once (one per GPU).
-- SplatWork Capture's Stereo mode (wide + ultra-wide pairs) is built but not yet recorded on a real iPhone. Whether
-  each phone delivers the lens calibration and depth maps alongside both photos is still to confirm. SplatWork for
-  Linux doesn't import stereo bundles yet (Mac only).
+- SplatWork Capture's Stereo mode (wide + ultra-wide pairs) has been recorded on an iPhone 16 Pro Max, with lens calibration for
+  both photos; other phones are still to confirm. The Mac's solve was wrong until 2026-12-18 (ROADMAP Q14) and no splat has
+  been measured since. SplatWork for Linux doesn't import stereo bundles yet (Mac only).
 - Dense points (2026-11-17, off by default): depth-map fusion was run on real datasets on the Mac (LiDAR capture,
   predicted depth on a 927-frame video) and through a local worker. COLMAP multi-view stereo, the NVIDIA path, is
   untested on real hardware: it has only run against a stand-in `colmap` in `tools/tests/test_dense.py`. Test on

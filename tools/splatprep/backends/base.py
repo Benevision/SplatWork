@@ -343,7 +343,9 @@ class FeatureMatchBackend(Backend):
                 cfg = write_rig_config(rig, ctx.work_dir / "rig.json")
                 rec, mapper = run_rig_mapper(db_path, tree, ctx.work_dir / "sparse", cfg, ctx.opt("mapper", "auto"),
                                              ctx.log_path, ctx.progress.sub("mapping"), rig.num_frames,
-                                             fix_intrinsics=rig.intrinsics is not None)
+                                             fix_intrinsics=rig.intrinsics is not None or len(rig.lenses) == rig.num_sensors)
+                if rig.has_baseline:
+                    rec = _metric_rig(rec, info, rig, db_path, tree, ctx)
                 back = rig.original_name()
                 for im in rec.images.values():
                     im.name = back.get(im.name, im.name)
@@ -378,6 +380,24 @@ class FeatureMatchBackend(Backend):
 #: placed cameras match GPS: the global mapper keeps only its largest connected part (498 of 1,229 photos on a drone
 #: survey, where the GPS-held incremental mapper placed 959).
 GPS_HELD_MIN_REGISTERED = 0.7
+
+
+def _metric_rig(rec, info, rig, db_path, tree, ctx):
+    """The solve of a rig with a baseline, put in metres by the distance between its lenses (rig_scale.py)."""
+    from ..mapper import _largest_model_dir
+    from ..rig_scale import make_metric
+
+    frames = {d: (rig.frame[i], rig.sensor[i]) for i, d in enumerate(rig.db_names)}
+    sensors = {s: (rig.rotations[s], rig.centre(s)) for s in range(rig.num_sensors)}
+    sized, how = make_metric(_largest_model_dir(ctx.work_dir / "sparse"), db_path, tree, ctx.work_dir / "metric", frames, sensors,
+                             ctx.log_path, fix_intrinsics=rig.intrinsics is not None,
+                             progress=lambda f, m="": ctx.progress.message("mapping", m))
+    info["metricRig"] = how
+    if sized is None:
+        ctx.progress.message("mapping", f"the real size is unknown: {how.get('status')}")
+        return rec
+    ctx.progress.message("mapping", f"real size from the lens pairs: ×{how['factor']:.4g}")
+    return sized
 
 
 def _hold_to_gps(rec, info, db_path, ctx, gps_enu):
@@ -525,8 +545,8 @@ def write_database(
             # intrinsics when SplatWork sent them
             s = rig.sensor[i]
             if s not in cam_for_sensor:
-                if rig.intrinsics:
-                    fx, fy, cx, cy = rig.intrinsics
+                if rig.intrinsics or s in rig.lenses:
+                    fx, fy, cx, cy = rig.intrinsics or rig.lenses[s]
                     cam_for_sensor[s] = db.add_camera(CAMERA_MODEL_IDS["PINHOLE"], w, h, np.array([fx, fy, cx, cy], float), True)
                 else:
                     params, has_prior = initial_camera_params(model, w, h, prior, exif_focal_px(ctx.image_dir / name, w, h))

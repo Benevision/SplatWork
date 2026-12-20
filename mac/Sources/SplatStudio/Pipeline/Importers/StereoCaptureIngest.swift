@@ -52,7 +52,10 @@ enum StereoCaptureIngest {
         return (obj["source"] as? String) == source
     }
 
-    /// Apple's `extrinsicMatrix` (3×4 row-major [R | t], t in mm, camera from reference) as (R, t in metres).
+    /// Apple's `extrinsicMatrix` (3×4 row-major [R | t], t in mm) as (R, t in metres): the camera's POSE in the reference
+    /// camera's frame, x_ref = R x_cam + t, so t is where the lens sits. Read the other way round (x_cam = R x_ref + t) it
+    /// puts the ultra-wide on the wrong side: 99 % of the matches of a pair then lie behind the cameras (9 captures of an
+    /// iPhone 16 Pro Max, 2026-12-18; ROADMAP Q14).
     static func extrinsics(_ e: [Float]?) -> (simd_float3x3, SIMD3<Float>)? {
         guard let e, e.count == 12 else { return nil }
         let R = simd_float3x3(rows: [SIMD3(e[0], e[1], e[2]), SIMD3(e[4], e[5], e[6]), SIMD3(e[8], e[9], e[10])])
@@ -63,9 +66,9 @@ enum StereoCaptureIngest {
     /// nil when the calibration is missing or implausible (lenses 5–60 mm apart, turned < 5°).
     static func rigOffset(wide: [Float]?, ultra: [Float]?) -> (R: simd_float3x3, centre: SIMD3<Float>)? {
         guard let (Rw, tw) = extrinsics(wide), let (Ru, tu) = extrinsics(ultra) else { return nil }
-        // x_w = Rw x_ref + tw, x_u = Ru x_ref + tu  ⇒  x_w = (Rw Ruᵀ) x_u + (tw − Rw Ruᵀ tu)
-        let R = Rw * Ru.transpose
-        let c = tw - R * tu
+        // x_ref = Rw x_w + tw = Ru x_u + tu  ⇒  x_w = (Rwᵀ Ru) x_u + Rwᵀ (tu − tw)
+        let R = Rw.transpose * Ru
+        let c = Rw.transpose * (tu - tw)
         let angle = acos(max(-1, min(1, (R[0, 0] + R[1, 1] + R[2, 2] - 1) / 2))) * 180 / .pi
         let d = simd_length(c)
         guard d > 0.005, d < 0.06, angle < 5 else { return nil }
