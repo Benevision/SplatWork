@@ -648,6 +648,7 @@ var imageDecodeConcurrency: Int {
 /// Runs `body` for indices 0..<count with bounded parallelism, preserving result order. Cancellable.
 func parallelMap<T: Sendable>(_ count: Int, maxConcurrent: Int = ProcessInfo.processInfo.activeProcessorCount,
                               _ body: @escaping @Sendable (Int) throws -> T) async throws -> [T] {
+    guard count > 0 else { return [] }      // `limit` below is at least 1: without this, body(0) ran on an empty list
     var results = [T?](repeating: nil, count: count)
     try await withThrowingTaskGroup(of: (Int, T).self) { group in
         var next = 0

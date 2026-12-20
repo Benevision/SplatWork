@@ -24,6 +24,9 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
   on one room, same steps and splat budget: surfaces in the box score 0.7 dB higher (better in 12 of 14 held-out photos),
   with 392,994 splats on them instead of 175,599. Training takes about as long (406 against 390 s).
 
+- **Fixed: importing an iPhone capture crashed after its last photo** when the capture had no ultra-wide photos added to it, which is
+  every ordinary capture. Only in developer builds since 2026-12-18 and in SplatWork Capture built from them.
+
 - **Steadier camera positions for iPhone captures.** "Refine capture poses" now uses SplatWork's own solver instead of
   COLMAP's bundle adjuster, which ignored the phone's recorded path and could throw single cameras up to 27 cm off. The
   new one holds cameras to the recorded path, ignores wrong matches, lets photos with few matches follow their
