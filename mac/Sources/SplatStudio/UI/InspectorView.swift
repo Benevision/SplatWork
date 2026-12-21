@@ -54,7 +54,7 @@ struct ViewPanel: View {
                                                 Color(red: 0.20, green: 0.72, blue: 0.32)], startPoint: .leading, endPoint: .trailing)
                             .frame(height: 8).clipShape(Capsule())
                     }
-                    HStack { Text("Seen by 1–2 photos, or only from far away"); Spacer(); Text("Seen closely by many") }
+                    HStack { Text("Few photos, far away, or one angle"); Spacer(); Text("Close & multi-angle") }
                         .font(.caption2).foregroundStyle(.secondary)
                     if model.coverageBusy { ProgressView().controlSize(.small) }
                     if let info = model.coverageInfo { Text(info).font(.caption).fixedSize(horizontal: false, vertical: true) }
@@ -76,6 +76,8 @@ struct ViewPanel: View {
             }
             SettingRow(id: "viewer.splatScale") { NumberSlider(value: $model.viewer.splatScale.double, range: 0.1...3, width: 110, decimals: 2) }
             SettingRow(id: "viewer.alphaCutoff") { NumberSlider(value: $model.viewer.alphaCutoff.double, range: 0.002...0.5, log: true, width: 110) }
+            SettingRow(id: "viewer.nearClip") { NumberSlider(value: $model.viewer.nearClip.double, range: 0.01...1.0, log: true, width: 110, decimals: 2) }
+            SettingRow(id: "viewer.nearFade") { NumberSlider(value: $model.viewer.nearFade.double, range: 0.0...0.5, width: 110, decimals: 2) }
             SettingRow(id: "viewer.showCameras") { Toggle("", isOn: $model.viewer.showCameras).labelsHidden()
                     .disabled(model.dataset == nil && (model.remoteWatch.cameras ?? []).isEmpty)
                     .help(model.dataset == nil && (model.remoteWatch.cameras ?? []).isEmpty

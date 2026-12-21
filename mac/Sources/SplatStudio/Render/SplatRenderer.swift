@@ -79,6 +79,24 @@ struct ViewerSettings: Equatable, Codable {
     var highlightSelection = true
     var lazySort = true
     var antialiasOverride: Bool? = nil
+    /// Near-plane clip distance in scene units (hides oversized near-camera floaters when orbiting off-angle).
+    var nearClip: Float = 0.02
+    /// Smooth opacity fade distance past `nearClip` (0 = hard cut).
+    var nearFade: Float = 0.08
+
+    init() {}
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func d<T: Decodable>(_ k: CodingKeys, _ v: inout T) { if let x = try? c.decode(T.self, forKey: k) { v = x } }
+        d(.displayMode, &displayMode); d(.maxSHDegree, &maxSHDegree); d(.splatScale, &splatScale)
+        d(.background, &background); d(.sixteenBitSort, &sixteenBitSort); d(.alphaCutoff, &alphaCutoff)
+        d(.renderScale, &renderScale); d(.showCameras, &showCameras); d(.showGrid, &showGrid)
+        d(.cropEnabled, &cropEnabled); d(.highlightSelection, &highlightSelection); d(.lazySort, &lazySort)
+        d(.nearClip, &nearClip); d(.nearFade, &nearFade)
+        crop = try? c.decode(CropRegion.self, forKey: .crop)
+        antialiasOverride = try? c.decode(Bool.self, forKey: .antialiasOverride)
+    }
 }
 
 struct RenderStats: Equatable {
@@ -234,8 +252,8 @@ final class SplatRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
             uniforms.splatScale = st.splatScale
             let aa = st.antialiasOverride ?? scene.antialiased
             uniforms.flags = (aa ? 1 : 0) | (UInt32(st.displayMode.rawValue) << 8)
-            uniforms.setCrop(st, near: cam.near, far: cam.far)
-            uniforms.misc = SIMD4(st.alphaCutoff, st.highlightSelection ? 1 : 0, 0.3, 0)
+            uniforms.setCrop(st, near: max(cam.near, st.nearClip), far: cam.far)
+            uniforms.misc = SIMD4(st.alphaCutoff, st.highlightSelection ? 1 : 0, 0.3, max(st.nearFade, 0))
             let key = (cam, st, ObjectIdentifier(scene), size)
             let unchanged = st.lazySort && lastKey.map { $0.0 == key.0 && $0.1 == key.1 && $0.2 == key.2 && $0.3 == key.3 } == true && gen == lastEditGeneration
             if !unchanged {
@@ -346,8 +364,8 @@ final class SplatRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                                     width: width, height: height, count: scene.count, shDegree: min(st.maxSHDegree, scene.shDegree))
         u.splatScale = st.splatScale
         u.flags = ((st.antialiasOverride ?? scene.antialiased) ? 1 : 0) | (UInt32(st.displayMode.rawValue) << 8)
-        u.setCrop(st, near: cam.near, far: cam.far)
-        u.misc = SIMD4(st.alphaCutoff, 0, 0.3, 0)
+        u.setCrop(st, near: max(cam.near, st.nearClip), far: cam.far)
+        u.misc = SIMD4(st.alphaCutoff, 0, 0.3, max(st.nearFade, 0))
         let cb = ctx.queue.makeCommandBuffer()!
         let enc = cb.makeComputeCommandEncoder()!
         enc.setBuffer(scene.gpos, offset: 0, index: 0); enc.setBuffer(scene.gcov, offset: 0, index: 1)

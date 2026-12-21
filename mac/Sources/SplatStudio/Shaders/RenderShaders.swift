@@ -87,12 +87,14 @@ kernel void project_splats(device const float4* gpos [[buffer(0)]],
     float3 cov = project_cov(mean, c0.xyz * sc2, float3(c0.w, c1.x, c1.y) * sc2, cam, t, J, W);
     float near = cam.cropMin.w, far = cam.cropMax.w;
     if (t.z < near) return;
+    float nearFade = cam.misc.w;
+    float fade = nearFade > 1e-4f ? smoothstep(near, near + nearFade, t.z) : 1.0f;
     float dil = cam.misc.z;
     float det0 = cov.x * cov.z - cov.y * cov.y;
     cov.x += dil; cov.z += dil;
     float det = cov.x * cov.z - cov.y * cov.y;
     if (det <= 0) return;
-    float opacity = po.w;
+    float opacity = po.w * fade;
     if (cam.flags & 1) opacity *= sqrt(max(det0, 0.0f) / det);
     if (opacity < cam.misc.x) return;
     float2 center = float2(cam.intr.x * t.x / t.z + cam.intr.z, cam.intr.y * t.y / t.z + cam.intr.w);

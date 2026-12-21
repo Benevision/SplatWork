@@ -11,7 +11,7 @@ import simd
 /// so it works for a bedroom in metres and an SfM scene in arbitrary units alike.
 extension ShaderSource {
     static let coverage = #"""
-struct CovCam { float4 r0; float4 r1; float4 r2; float4 intr; uint4 dims; };   // w2c rows, fx fy cx cy, w h dw dh
+struct CovCam { float4 r0; float4 r1; float4 r2; float4 intr; uint4 dims; float4 pos; };   // w2c rows, fx fy cx cy, w h dw dh, camera world pos
 
 kernel void coverage_compute(device const float4* gpos [[buffer(0)]],
                              device const CovCam* cams [[buffer(1)]],
@@ -19,11 +19,12 @@ kernel void coverage_compute(device const float4* gpos [[buffer(0)]],
                              device const uint* depthOff [[buffer(3)]],
                              constant uint& ncam [[buffer(4)]],
                              constant uint& n [[buffer(5)]],
-                             device float2* out [[buffer(6)]],
+                             device float4* out [[buffer(6)]],
                              uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
     float3 p = gpos[i].xyz;
     float cnt = 0, best = 0;
+    float3 dirSum = float3(0);
     for (uint c = 0; c < ncam; c++) {
         CovCam k = cams[c];
         float z = dot(k.r2.xyz, p) + k.r2.w;
@@ -40,8 +41,13 @@ kernel void coverage_compute(device const float4* gpos [[buffer(0)]],
         }
         cnt += 1;
         best = max(best, k.intr.x / z);
+        float3 dv3 = k.pos.xyz - p;
+        float dl = length(dv3);
+        if (dl > 1e-5f) dirSum += dv3 / dl;
     }
-    out[i] = float2(cnt, best);
+    // Mean angular spread (radians): 0 = all photos looked from one direction; ~0.5+ = wide multi-angle coverage.
+    float spread = cnt >= 2.0f ? acos(clamp(length(dirSum) / cnt, 0.0f, 1.0f)) : 0.0f;
+    out[i] = float4(cnt, best, spread, 0);
 }
 """#
 }
@@ -95,13 +101,16 @@ enum Coverage {
     }
 
     private struct CovCam {
-        var r0: SIMD4<Float>, r1: SIMD4<Float>, r2: SIMD4<Float>, intr: SIMD4<Float>, dims: SIMD4<UInt32>
+        var r0: SIMD4<Float>, r1: SIMD4<Float>, r2: SIMD4<Float>, intr: SIMD4<Float>, dims: SIMD4<UInt32>, pos: SIMD4<Float>
     }
 
     /// Views at or below this count score 0; at or above `goodViews` they score 1.
     static let poorViews: Float = 2, goodViews: Float = 8
     /// Detail relative to the median: ¼ of typical (seen from 4× further) scores 0, typical or better scores 1.
     static let poorDetailRatio: Float = 0.25
+    /// Angular spread of viewing directions (degrees): a splat seen by 50 photos all from one angle fails off-angle
+    /// (audit E2). ≤ `poorAngleDeg` scores 0; ≥ `goodAngleDeg` scores 1.
+    static let poorAngleDeg: Float = 5, goodAngleDeg: Float = 25
 
     static func compute(scene: SplatScene, dataset: PreparedDataset, ctx: MetalContext = .shared) throws -> Result {
         let cams = dataset.manifest.cameras
@@ -120,7 +129,8 @@ enum Coverage {
                 dims.z = UInt32(dw); dims.w = UInt32(dh)
             }
             offsets.append(off)
-            gpuCams.append(CovCam(r0: row(0), r1: row(1), r2: row(2), intr: SIMD4(c.fx, c.fy, c.cx, c.cy), dims: dims))
+            let cc = c.center
+            gpuCams.append(CovCam(r0: row(0), r1: row(1), r2: row(2), intr: SIMD4(c.fx, c.fy, c.cx, c.cy), dims: dims, pos: SIMD4(cc.x, cc.y, cc.z, 0)))
         }
         let n = scene.count
         guard n > 0, !gpuCams.isEmpty else { throw PipelineError.noInput("no cameras or splats") }
@@ -128,7 +138,7 @@ enum Coverage {
         let offBuf = ctx.device.makeBuffer(bytes: offsets, length: 4 * offsets.count)!
         let depthBuf: MTLBuffer = depthHalves.isEmpty ? ctx.buffer(4)
             : depthHalves.withUnsafeBytes { ctx.device.makeBuffer(bytes: $0.baseAddress!, length: depthHalves.count)! }
-        let out = ctx.buffer(n * 8, label: "coverage raw")
+        let out = ctx.buffer(n * 16, label: "coverage raw")
         var ncam = UInt32(gpuCams.count), nn = UInt32(n)
         let cb = ctx.queue.makeCommandBuffer()!
         let enc = cb.makeComputeCommandEncoder()!
@@ -139,7 +149,7 @@ enum Coverage {
         enc.dispatch1D(ctx.pipeline("coverage_compute"), count: n)
         enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
 
-        let raw = out.contents().bindMemory(to: SIMD2<Float>.self, capacity: n)
+        let raw = out.contents().bindMemory(to: SIMD4<Float>.self, capacity: n)
         var seenBest: [Float] = [], views: [Float] = []
         seenBest.reserveCapacity(n); views.reserveCapacity(n)
         let pos = scene.gpos.contents().bindMemory(to: SIMD4<Float>.self, capacity: n)
@@ -155,13 +165,15 @@ enum Coverage {
         let cov = scene.gcov.contents().bindMemory(to: SIMD4<Float>.self, capacity: n * 2)
         var poor: Double = 0, unseen: Double = 0, counted: Double = 0
         let lp = log2(poorDetailRatio)
+        let radToDeg: Float = 180 / .pi
         for i in 0..<n {
-            let (cnt, best) = (raw[i].x, raw[i].y)
+            let (cnt, best, spread) = (raw[i].x, raw[i].y, raw[i].z * radToDeg)
             var s: Float = 0
             if cnt > 0 {
                 let v = min(max((cnt - poorViews) / (goodViews - poorViews), 0), 1)
                 let d = min(max((log2(max(best / medianBest, 1e-6)) - lp) / -lp, 0), 1)
-                s = min(v, d)
+                let a = min(max((spread - poorAngleDeg) / (goodAngleDeg - poorAngleDeg), 0), 1)
+                s = min(v, min(d, a))
             }
             sp[i] = s
             if pos[i].w > 0.1 {
