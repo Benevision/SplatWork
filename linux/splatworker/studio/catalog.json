@@ -91,6 +91,28 @@
    "advanced": true
   },
   {
+   "id": "viewer.nearClip",
+   "group": "Viewer",
+   "title": "Near clip",
+   "summary": "Hides splats closer to the camera than this distance.",
+   "detail": "Raising near clip (for example to 0.15–0.25 m) clears oversized foreground floaters that block the view when moving off the capture path.",
+   "defaultValue": "0.02",
+   "range": "0.01–1.0",
+   "effects": "",
+   "advanced": true
+  },
+  {
+   "id": "viewer.nearFade",
+   "group": "Viewer",
+   "title": "Near fade",
+   "summary": "Smoothly fades splats over this distance past the near clip plane.",
+   "detail": "Prevents foreground splats from popping abruptly as the camera moves close to surfaces or floaters. 0 = hard clip.",
+   "defaultValue": "0.08",
+   "range": "0–0.5",
+   "effects": "",
+   "advanced": true
+  },
+  {
    "id": "viewer.lazySort",
    "group": "Viewer",
    "title": "Skip work when idle",
