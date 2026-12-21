@@ -143,11 +143,13 @@ Each item is a known defect with evidence; fix, measure, tick.
       and after a block merge; the only prune today is opacity above 0.005.
 - [ ] **Presets leave too little refinement** (Q3): `densifyStop` stored as a fraction of the steps (about 0.5) in
       every preset; the Mac inspector rescales it when steps change, as the CLI already does.
-- [ ] **Resume loses optimiser state on the Mac** (Q4): checkpoint Adam moments, step count and colour grids.
-      Linux: write resume state every few minutes, not only on pause.
+- [x] **Resume loses optimiser state on the Mac** (Q4): checkpoint Adam moments, step count and colour grids
+      atomically alongside the checkpoint PLY (`checkpoint.ply.opt`). Linux (gsplat and Vulkan): write resume state
+      periodically every 5 minutes (`SPLAT_RESUME_INTERVAL_SEC`), not only on pause. *Done 2026-12-21.*
 - [ ] **Remote solve differs from local** (Q5): one recipe on both sides (the Mac uses COLMAP SIFT locally but
-      SIFT + LightGlue + pycolmap remotely); return the solve stats from the worker (`processing.py` reads a
-      `stats` key that `run_request` never returns); show the alignment and refinement lines on the Mac.
+      SIFT + LightGlue + pycolmap remotely); show the alignment and refinement lines on the Mac. *(2026-12-21: fixed
+      `linux/splatworker/processing.py` returning `None` for `stats` because `run_request` returns the stats dict
+      directly.)*
 - [x] **Pose refinement can move single frames 20–28 cm** (Q6): own pose solver (`tools/splatprep/pose_ba.py`) held to
       the recorded path, per-frame moves in `splatprep.log`, and the Mac says whether refinement was accepted.
       *Done 2026-12-18, measured on the Mac with three iPhone captures (section 5 notes, "Q6"); not yet run on the
@@ -155,9 +157,11 @@ Each item is a known defect with evidence; fix, measure, tick.
 - [ ] **Colour correction taking over** (Q7): reproduce on the van and drone sets with the benchmark; decide on
       one design (see milestone 3, appearance) instead of a fifth patch.
 - [ ] Held-out photos are folded into the last steps of training (they are never trained on today).
-- [ ] Mac release builds use `-O`, not `-Ounchecked`; fix security finding F1 (symlinks in a worker's output zip
-      can write anywhere on the Mac).
-- [ ] The worker's `Region` docstring matches the code (splats are not confined to the region).
+- [x] Mac release builds use `-O`, not `-Ounchecked`; fix security finding F1 (symlinks in a worker's output zip
+      can write anywhere on the Mac). *Done 2026-12-21: `mac/Package.swift` uses `-O`, `ZipUtil.unzip` uses
+      `ZipReader.extract` on macOS too with resolved-path containment checks, and `RemoteFrameExtraction` rejects
+      symlinks before moving entries.*
+- [x] The worker's `Region` docstring matches the code (splats are not confined to the region). *Done 2026-12-21.*
 
 Done when: every item is ticked with numbers, and the van capture trains to within 0.5 dB of its best known result
 on every strategy and trainer.
@@ -301,9 +305,9 @@ Update this table whenever an issue is touched. "Fixes so far" is there so the n
 |---|---|---|---|---|
 | Q1 | MCMC training collapses above about 1 M splats | Van capture, block of 322 photos at 2400 px, cap 3.1 M: PSNR 19 → 11 dB near step 8,000 on **both** gsplat and Vulkan (2026-11-17); splats leave the block region, 94 % cut at export. Capped at 1 M: stable at 18–20 dB. Adaptive (430 k): 24–27 dB. | none | **Open.** Test in this order: (a) cap 3.1 M with depth, normal, colour correction and long-axis split off — done 2026-11-17, it collapsed earlier, see below; (b) `noiseLR` 0, then scaled by 1 / extent²; (c) noise gated to zero outside the region and relocation sampling limited to splats inside it; (d) long-axis split off alone (it shrinks the long axis a second time after relocation). Add the divergence guard regardless. |
 | Q2 | Low-opacity fog and floaters in exports | Mean opacity 0.12–0.16 on the van; Auto clean's census says invisible splats are "often most of the file" | Auto clean ×2, big-splat penalty, flat-surface work — all judged by eye | Open (milestone 1, 3) |
-| Q3 | Presets densify until near the end | Balanced 12 k of 15 k, Preview 4 k of 5 k; High measured better at 14 k of 30 k | — | Open |
-| Q4 | Resume restarts the optimiser (Mac); crash loses the run (Linux) | Adam moments zeroed on load; resume state written only on pause | — | Open |
-| Q5 | Remote and local solves differ | Different features and engines; stats and log lines dropped | — | Open |
+| Q3 | Presets densify until near the end | Balanced 12 k of 15 k, Preview 4 k of 5 k; High measured better at 14 k of 30 k | 2026-12-21: Mac inspector and CLI now rescale `densifyStop` proportionally when `iterations` changes | Partly solved: preset ratios still to measure & update |
+| Q4 | Resume restarts the optimiser (Mac); crash loses the run (Linux) | Adam moments zeroed on load; resume state written only on pause | 2026-12-21: Mac checkpoints `SWOPT001` Adam moments + grids atomically with PLY; Linux gsplat & Vulkan save resume state every 5 min | Fixed |
+| Q5 | Remote and local solves differ | Different features and engines; stats and log lines dropped | 2026-12-21: fixed `processing.py` `stats` key (`result.get("stats", result)`) | Partly solved: unified recipe & Mac log display open |
 | Q6 | Pose refinement outliers | 17 of 431 cameras differ by 20–28 cm between two solves of one capture. COLMAP's bundle adjuster ignores the recorded poses, so a tenth fewer matches moved cameras up to 27 cm | PoseSanity; 2026-12-18: own solver replaces COLMAP's adjuster | Fixed on the Mac (2026-12-18, notes below): at most 12 cm, 6 cameras over 5 cm instead of 59. Linux worker not measured |
 | Q7 | Colour correction absorbs scene colour | Drone held-out 14.9 → 9.3 dB; fired on both collapsed van blocks | 4 (off when exposure locked, opt-in, on by default, safeguard) | Open: needs one design. 2026-11-17: the safeguard fired on every Mac adaptive run because it ran on the step of an opacity reset (fixed: waits 500 steps). With the grid then staying on, ordinary held-out PSNR is about 1 dB lower on the van and 0.5 dB on the bedroom than with it off ([Q11_OFF_ANGLE.md](Q11_OFF_ANGLE.md)). 2026-11-18: the grid is on by default only on the Mac, and the Mac's locked-exposure rule does not cover it, so on SplatWork Capture data Metal trains with it while gsplat and Vulkan train with no correction; grid off gives +0.55 to +0.65 dB on low views and +0.4 to +0.6 dB on ordinary held-out views (van, bedroom). Done 2026-11-18 (Mac): the locked-exposure rule switches the grid off too (van 20.22 / 22.33 → 20.62 / 22.73, bedroom 20.05 / 20.90 → 20.67 / 21.58). Still open for captures with varying exposure |
 | Q8 | Block seams and per-block colour | Hard crop by centre; per-block grid mean; sky from one block | none; never measured | Open (milestone 5) |

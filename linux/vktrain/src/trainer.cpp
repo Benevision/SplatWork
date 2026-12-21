@@ -866,6 +866,9 @@ int runTraining(const TrainOptions& opt, const TrainConfig& cfg, Control& ctl, E
         em.status({{"state", "training"}, {"message", "training"}, {"step", startStep}, {"numGaussians", gs.n}});
         auto trainStart = Clock::now();
         auto lastReport = Clock::time_point();
+        auto lastResumeSave = trainStart;
+        const char* resumeIntervalEnv = std::getenv("SPLAT_RESUME_INTERVAL_SEC");
+        const double resumeSaveInterval = resumeIntervalEnv ? std::atof(resumeIntervalEnv) : 300.0;
         bool pauseWarned = false;
         std::map<std::pair<size_t, int>, std::vector<uint32_t>> scaledCache;   // progressive resolution targets
         double lastScale = 1.0;
@@ -1273,6 +1276,18 @@ int runTraining(const TrainOptions& opt, const TrainConfig& cfg, Control& ctl, E
                 writePreviewSplat((fs::path(opt.jobDir) / "preview.splat").string(), p);
                 previewStep = cur;
                 em.emit({{"type", "preview"}, {"step", cur}});
+            }
+            // ROADMAP Q4: write resumable state periodically so a crash loses at most a few minutes.
+            if (resumeSaveInterval > 0 && cur < cfg.iterations && seconds(lastResumeSave, Clock::now()) >= resumeSaveInterval) {
+                std::string rp = opt.resumePath();
+                if (!rp.empty()) {
+                    try {
+                        saveTo(rp, cur);
+                        lastResumeSave = Clock::now();
+                    } catch (const std::exception& e) {
+                        em.log(fmt("step %lld: periodic resume save failed (%s); continuing", (long long)cur, e.what()));
+                    }
+                }
             }
             auto now = Clock::now();
             if (seconds(lastReport, now) > 1.0 || cur == cfg.iterations || lastReport == Clock::time_point()) {

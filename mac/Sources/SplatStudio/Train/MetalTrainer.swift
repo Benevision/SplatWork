@@ -312,17 +312,149 @@ final class MetalTrainer: @unchecked Sendable {
     }
 
     /// Continues an interrupted run: its checkpoint's splats at the step it was saved. Call after `prepare`.
-    /// Learning-rate, SH and densification schedules all follow `step`; only the optimiser's moments start afresh.
-    func resume(from cloud: GaussianCloud, step s: Int) {
+    /// Continues an interrupted run: its checkpoint's splats at the step it was saved, plus optimiser moments and
+    /// colour-correction grids from `optimizerURL` when present and matching (ROADMAP Q4). Call after `prepare`.
+    func resume(from cloud: GaussianCloud, step s: Int, optimizerURL: URL? = nil) {
         paramLock.lock(); defer { paramLock.unlock() }
         load(cloud)
         step = min(max(0, s), config.iterations)
+        if let optimizerURL { _ = loadOptimizerStateUnlocked(from: optimizerURL) }
     }
 
     /// The current splats and the step they belong to, for a resumable checkpoint.
     func checkpoint() -> (cloud: GaussianCloud, step: Int) {
-        paramLock.lock(); let s = step; paramLock.unlock()
-        return (snapshot(), s)
+        paramLock.lock(); defer { paramLock.unlock() }
+        return (snapshotUnlocked(), step)
+    }
+
+    /// Captures splats, step, and full optimiser/colour-grid state atomically under a single `paramLock`
+    /// so `cloud.count` always matches the saved Adam moments even while densification is running (ROADMAP Q4).
+    func checkpointWithOptimizer() -> (cloud: GaussianCloud, step: Int, optimizerState: Data) {
+        paramLock.lock(); defer { paramLock.unlock() }
+        return (snapshotUnlocked(), step, encodeOptimizerStateUnlocked())
+    }
+
+    private static let optStateMagic: [UInt8] = Array("SWOPT001".utf8)
+
+    /// Encodes Adam moments, step counters, and appearance/bilateral-grid state (caller holds `paramLock`).
+    private func encodeOptimizerStateUnlocked() -> Data {
+        var out = Data()
+        func appendVal<T>(_ v: T) {
+            var x = v
+            withUnsafeBytes(of: &x) { out.append(contentsOf: $0) }
+        }
+        func appendArr<T>(_ a: [T]) {
+            a.withUnsafeBytes { out.append(contentsOf: $0) }
+        }
+        let curStep = Int32(step), curAdam = Int32(adamStep), curN = Int32(n)
+        let compactFlag: UInt8 = compactMoments ? 1 : 0
+        let hasAp: UInt8 = (config.appearanceCorrection && apParams != nil) ? 1 : 0
+        let hasBg: UInt8 = (config.bilateralGrid && bgGrid != nil) ? 1 : 0
+        let nv = Int32(viewSpecs.count)
+        let bgUpd = Int32(bgUpdates)
+        out.append(contentsOf: Self.optStateMagic)
+        appendVal(curStep); appendVal(curAdam); appendVal(curN)
+        appendVal(compactFlag); appendVal(hasAp); appendVal(hasBg); appendVal(UInt8(0))
+        appendVal(nv); appendVal(bgUpd)
+        for k in 0..<5 {
+            let ra = Int(curN) * momentRowBytes(k).0, rb = Int(curN) * momentRowBytes(k).1
+            if ra > 0 { out.append(m1[k].contents().assumingMemoryBound(to: UInt8.self), count: ra) }
+            if rb > 0 { out.append(m2[k].contents().assumingMemoryBound(to: UInt8.self), count: rb) }
+        }
+        if hasAp == 1 {
+            out.append(apParams.contents().assumingMemoryBound(to: UInt8.self), count: Int(nv) * 48)
+            appendArr(apM1); appendArr(apM2); appendArr(apSteps.map(Int32.init))
+        }
+        if hasBg == 1, let bgGrid {
+            out.append(bgGrid.contents().assumingMemoryBound(to: UInt8.self), count: Int(nv) * Self.bgSize * 4)
+            appendArr(bgM1); appendArr(bgM2); appendArr(bgSteps.map(Int32.init))
+        }
+        return out
+    }
+
+    /// Saves Adam moments, step counters, and appearance/bilateral-grid state atomically alongside a checkpoint PLY
+    /// (ROADMAP Q4).
+    func saveOptimizerState(to url: URL) throws {
+        paramLock.lock()
+        let data = encodeOptimizerStateUnlocked()
+        paramLock.unlock()
+        try Self.writeAtomically(data, to: url)
+    }
+
+    static func writeAtomically(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString.prefix(8))")
+        var ok = false
+        defer { if !ok { try? fm.removeItem(at: tmp) } }
+        try data.write(to: tmp, options: [])
+        if fm.fileExists(atPath: url.path) { _ = try fm.replaceItemAt(url, withItemAt: tmp) }
+        else { try fm.moveItem(at: tmp, to: url) }
+        ok = true
+    }
+
+    /// Restores saved Adam moments and colour-correction grids when they match the current splat count, precision
+    /// and view count. Returns true if restored, false if absent or incompatible (leaving fresh zero moments).
+    private func loadOptimizerStateUnlocked(from url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count >= 32 else { return false }
+        return data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var off = 0
+            func need(_ bytes: Int) -> Bool { off + bytes <= raw.count }
+            guard need(8), memcmp(base, Self.optStateMagic, 8) == 0 else { return false }
+            off += 8
+            func readVal<T>(_ type: T.Type) -> T? {
+                let sz = MemoryLayout<T>.size
+                guard need(sz) else { return nil }
+                let v = base.advanced(by: off).loadUnaligned(as: T.self)
+                off += sz
+                return v
+            }
+            guard let savedStep = readVal(Int32.self), let savedAdam = readVal(Int32.self), let savedN = readVal(Int32.self),
+                  let savedCompact = readVal(UInt8.self), let hasAp = readVal(UInt8.self), let hasBg = readVal(UInt8.self),
+                  let _ = readVal(UInt8.self), let savedNV = readVal(Int32.self), let savedBgUpd = readVal(Int32.self) else { return false }
+            guard Int(savedN) == n, (savedCompact != 0) == compactMoments, Int(savedNV) == viewSpecs.count else { return false }
+            _ = savedStep
+            // Verify total remaining size before mutating GPU buffers.
+            var expected = 0
+            for k in 0..<5 { expected += n * (momentRowBytes(k).0 + momentRowBytes(k).1) }
+            if hasAp == 1 { expected += Int(savedNV) * (48 + 48 + 48 + 4) }
+            if hasBg == 1 { expected += Int(savedNV) * (Self.bgSize * 4 * 3 + 4) }
+            guard need(expected) else { return false }
+            for k in 0..<5 {
+                let ra = n * momentRowBytes(k).0, rb = n * momentRowBytes(k).1
+                if ra > 0 { memcpy(m1[k].contents(), base.advanced(by: off), ra); off += ra }
+                if rb > 0 { memcpy(m2[k].contents(), base.advanced(by: off), rb); off += rb }
+            }
+            if hasAp == 1 {
+                let nv = Int(savedNV)
+                let pBytes = nv * 48
+                if config.appearanceCorrection, apParams != nil {
+                    memcpy(apParams.contents(), base.advanced(by: off), pBytes); off += pBytes
+                    apM1.withUnsafeMutableBytes { memcpy($0.baseAddress!, base.advanced(by: off), pBytes) }; off += pBytes
+                    apM2.withUnsafeMutableBytes { memcpy($0.baseAddress!, base.advanced(by: off), pBytes) }; off += pBytes
+                    var st = [Int32](repeating: 0, count: nv)
+                    st.withUnsafeMutableBytes { memcpy($0.baseAddress!, base.advanced(by: off), nv * 4) }; off += nv * 4
+                    apSteps = st.map(Int.init)
+                } else { off += pBytes * 3 + nv * 4 }
+            }
+            if hasBg == 1 {
+                let nv = Int(savedNV)
+                let gBytes = nv * Self.bgSize * 4
+                if config.bilateralGrid, let bgGrid {
+                    memcpy(bgGrid.contents(), base.advanced(by: off), gBytes); off += gBytes
+                    bgM1.withUnsafeMutableBytes { memcpy($0.baseAddress!, base.advanced(by: off), gBytes) }; off += gBytes
+                    bgM2.withUnsafeMutableBytes { memcpy($0.baseAddress!, base.advanced(by: off), gBytes) }; off += gBytes
+                    var st = [Int32](repeating: 0, count: nv)
+                    st.withUnsafeMutableBytes { memcpy($0.baseAddress!, base.advanced(by: off), nv * 4) }; off += nv * 4
+                    bgSteps = st.map(Int.init)
+                    bgUpdates = Int(savedBgUpd)
+                } else { off += gBytes * 3 + nv * 4 }
+            }
+            adamStep = max(0, Int(savedAdam))
+            return true
+        }
     }
 
     /// Replaces all parameters (also used to resume from a checkpoint).
@@ -1435,6 +1567,10 @@ final class MetalTrainer: @unchecked Sendable {
     /// the exact alias-free model without format changes.
     func snapshot(minOpacity: Float? = nil) -> GaussianCloud {
         paramLock.lock(); defer { paramLock.unlock() }
+        return snapshotUnlocked(minOpacity: minOpacity)
+    }
+
+    private func snapshotUnlocked(minOpacity: Float? = nil) -> GaussianCloud {
         if config.filter3D { updateFilter3D() }
         let sf2Ptr = config.filter3D ? ptr(filter3dBuf) : nil
         var g = GaussianCloud()

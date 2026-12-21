@@ -293,7 +293,8 @@ final class TrainingSession {
                 }
                 try t.prepare { msg in Task { @MainActor in self?.state = .preparing(msg) } }
                 if let (url, step) = resumeFrom, let g = try? SplatFileFormat.load(url: url) {
-                    t.resume(from: g, step: step)
+                    let optURL = url.appendingPathExtension("opt")
+                    t.resume(from: g, step: step, optimizerURL: optURL)
                     await MainActor.run { self?.remoteMessage = "Continuing from the checkpoint at step \(step.formatted())." }
                 }
                 await MainActor.run { self?.state = .training; self?.present(t.makeScene()) }
@@ -305,6 +306,7 @@ final class TrainingSession {
                 saver.cancel(); _ = await saver.value
                 t.releaseBuffers()
                 try PLYCodec.writeGaussians(result, to: output, up: dataset.upVectorSIMD)
+                try? FileManager.default.removeItem(at: Self.checkpointURL(for: output).appendingPathExtension("opt"))
                 let scene = SplatScene(cloud: result)
                 await MainActor.run { self?.finish(result: result, scene: scene, output: output) }
             } catch TrainerError.cancelled {
@@ -321,7 +323,7 @@ final class TrainingSession {
 
     /// Writes the trainer's splats and step to `checkpointURL(for: output)` (atomically) and notes it in the project.
     nonisolated private static func saveCheckpoint(_ t: MetalTrainer, output: URL, session: TrainingSession?) async {
-        let (g, step) = t.checkpoint()
+        let (g, step, optState) = t.checkpointWithOptimizer()
         guard step > 0 else { return }
         let url = checkpointURL(for: output)
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)-" + url.lastPathComponent)
@@ -334,6 +336,7 @@ final class TrainingSession {
                 let a = tmp.deletingPathExtension().appendingPathExtension(ext), b = url.deletingPathExtension().appendingPathExtension(ext)
                 if FileManager.default.fileExists(atPath: a.path) { try? FileManager.default.removeItem(at: b); try? FileManager.default.moveItem(at: a, to: b) }
             }
+            try? MetalTrainer.writeAtomically(optState, to: url.appendingPathExtension("opt"))
         } catch { return }
         await MainActor.run {
             guard let session, let project = session.projectDir else { return }

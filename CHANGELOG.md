@@ -6,6 +6,18 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **Security & hardening (Milestone 1):**
+  - Fixed high-severity finding **F1**: `ZipUtil.unzip` on macOS now extracts with `ZipReader.extract` (skipping
+    symlinks, rejecting `..` / absolute paths, and verifying resolved parent paths stay inside the target directory)
+    instead of `ditto -x -k`, and `RemoteFrameExtraction` refuses symlinks before moving entries into the dataset.
+  - Mac release builds now compile with `-O` instead of `-Ounchecked` (bounds and overflow checks kept).
+- **Resuming training keeps full optimiser state (Q4):** Mac checkpoints now atomically save Adam moments, step count,
+  and appearance/bilateral grids alongside `checkpoint.ply` (`checkpoint.ply.opt`), and Linux workers (gsplat and
+  Vulkan) now periodically save resumable state every 5 minutes during training so crashes lose at most a few minutes.
+- **Small Milestone 1 fixes:** Mac inspector and CLI rescale `densifyStop` proportionally when `iterations` changes
+  (Q3); fixed Linux worker `processing.py` returning `None` for solve `stats` (Q5); updated `Region` docstring to match
+  block-training behaviour.
+
 - **Viewer: Near clip, Near fade, and angle-spread Coverage.** The Display inspector and `SplatStudio --render` now
   provide `Near clip` (default `0.02`) and `Near fade` (default `0.08`) sliders to smoothly fade oversized foreground
   floaters when inspecting off-angle views. Coverage mode (`Coverage.swift`, audit E2) now accounts for the 3D angular

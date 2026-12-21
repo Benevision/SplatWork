@@ -1203,6 +1203,8 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
     preview_step = None
     train_start = time.time()
     last_report = 0.0
+    last_resume_save = train_start
+    resume_save_interval = float(os.environ.get("SPLAT_RESUME_INTERVAL_SEC", "300"))
 
     use_appearance = cfg.appearanceCorrection
     if use_appearance and exposure_locked([v.camera for v in train_views + eval_views]):
@@ -1552,6 +1554,15 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
             export_preview_splat(params, Path(preview_path))
             preview_step = cur
             progress.preview(cur)
+
+        # ROADMAP Q4: write resumable state periodically so a crash loses at most a few minutes.
+        if (resume_path is not None and resume_save_interval > 0 and cur < cfg.iterations
+                and (time.time() - last_resume_save) >= resume_save_interval):
+            try:
+                save_state(cur)
+                last_resume_save = time.time()
+            except Exception as exc:
+                log(f"step {cur}: periodic resume save failed ({exc}); continuing")
 
         now = time.time()
         if now - last_report > 1.0 or cur == cfg.iterations:
