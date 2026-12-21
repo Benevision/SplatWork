@@ -12,6 +12,32 @@ struct RasterParams {
     uint sky; float normalWeight; uint pad2; uint pad3;   // sky = 1: dL/dT_final per pixel comes from skyDT (learned skybox)
 };
 
+// ---------------------------------------------------------------- Mip-Splatting 3D smoothing filter
+struct Filter3DCam { float4 r0; float4 r1; float4 r2; float4 bounds; };  // w2c rows + (limx, limy, minFocal, 0)
+
+kernel void compute_filter3d(device const float* pos [[buffer(0)]],
+                             device const Filter3DCam* cams [[buffer(1)]],
+                             constant uint& ncam [[buffer(2)]],
+                             constant uint& n [[buffer(3)]],
+                             constant float& filterVar [[buffer(4)]],
+                             device float* sf2Out [[buffer(5)]],
+                             uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    float3 p = float3(pos[i*3], pos[i*3+1], pos[i*3+2]);
+    float maxFreq = 0.0f;
+    for (uint c = 0; c < ncam; c++) {
+        Filter3DCam k = cams[c];
+        float z = dot(k.r2.xyz, p) + k.r2.w;
+        if (z <= 0.05f) continue;
+        float x = dot(k.r0.xyz, p) + k.r0.w;
+        float y = dot(k.r1.xyz, p) + k.r1.w;
+        if (fabs(x / z) <= k.bounds.x && fabs(y / z) <= k.bounds.y) {
+            maxFreq = max(maxFreq, k.bounds.z / z);
+        }
+    }
+    sf2Out[i] = maxFreq > 1e-6f ? (filterVar / (maxFreq * maxFreq)) : 0.0f;
+}
+
 // ---------------------------------------------------------------- preprocess (forward)
 kernel void train_preprocess(device const float* pos [[buffer(0)]],
                              device const float* logScale [[buffer(1)]],
@@ -28,6 +54,7 @@ kernel void train_preprocess(device const float* pos [[buffer(0)]],
                              device uint* depthKeys [[buffer(12)]],
                              device uint* sortVals [[buffer(13)]],
                              device const uchar* alive [[buffer(14)]],
+                             device const float* filter3d [[buffer(15)]],
                              uint i [[thread_position_in_grid]]) {
     if (i >= cam.count) return;
     sortVals[i] = i;
@@ -36,7 +63,9 @@ kernel void train_preprocess(device const float* pos [[buffer(0)]],
     rects[i] = uint4(0);
     if (alive[i] == 0) return;
     float3 p = float3(pos[i*3], pos[i*3+1], pos[i*3+2]);
-    float3 s = exp(float3(logScale[i*3], logScale[i*3+1], logScale[i*3+2]));
+    float3 sRaw = exp(float3(logScale[i*3], logScale[i*3+1], logScale[i*3+2]));
+    float sf2 = (cam.flags & 4u) != 0u ? filter3d[i] : 0.0f;
+    float3 s = sf2 > 0.0f ? sqrt(sRaw * sRaw + sf2) : sRaw;
     float4 q = float4(quat[i*4], quat[i*4+1], quat[i*4+2], quat[i*4+3]);
     float ql = length(q); q = ql > 1e-12f ? q / ql : float4(1,0,0,0);
     float3x3 R = quat_to_rot(q);
@@ -50,7 +79,9 @@ kernel void train_preprocess(device const float* pos [[buffer(0)]],
     float a = cov.x + dil, b = cov.y, c = cov.z + dil;
     float det = a * c - b * b;
     if (det <= 1e-12f) return;
-    float o = 1.0f / (1.0f + exp(-opLogit[i]));
+    float oRaw = 1.0f / (1.0f + exp(-opLogit[i]));
+    float c3d = sf2 > 0.0f ? (sRaw.x / s.x) * (sRaw.y / s.y) * (sRaw.z / s.z) : 1.0f;
+    float o = oRaw * c3d;
     float comp = (cam.flags & 1) ? sqrt(max(det0, 0.0f) / det) : 1.0f;
     float oe = o * comp;
     float idet = 1.0f / det;
@@ -947,10 +978,15 @@ kernel void preprocess_backward(device const float* pos [[buffer(0)]],
                                 constant float4& reg [[buffer(15)]],     // x: opacityReg/N, y: scaleReg/(3N), z: anisotropyReg/N, w: max axis ratio
                                 constant float2& big [[buffer(16)]],     // x: bigSplatReg/N, y: largest allowed tan(half-angle)
                                 constant float4& reg2 [[buffer(17)]],    // x: flatnessReg/N, y: opacityBinaryReg/N (0 before its start)
+                                device const float* filter3d [[buffer(18)]],
                                 uint i [[thread_position_in_grid]]) {
     if (i >= cam.count) return;
     float o = 1.0f / (1.0f + exp(-opLogit[i]));
-    float3 s = exp(float3(logScale[i*3], logScale[i*3+1], logScale[i*3+2]));
+    float3 sRaw = exp(float3(logScale[i*3], logScale[i*3+1], logScale[i*3+2]));
+    float sf2 = (cam.flags & 4u) != 0u ? filter3d[i] : 0.0f;
+    float3 s = sf2 > 0.0f ? sqrt(sRaw * sRaw + sf2) : sRaw;
+    float c3d = sf2 > 0.0f ? (sRaw.x / s.x) * (sRaw.y / s.y) * (sRaw.z / s.z) : 1.0f;
+    float oEff = o * c3d;
     // MCMC opacity and scale regularisers apply only to gaussians visible in this view (ROADMAP Q1):
     // penalising unseen splats decays them on >90 % of steps on large captures (~74 % dead → +0.85 dB
     // held-out and 2.25× surviving splats when limited to visible splats).
@@ -959,23 +995,23 @@ kernel void preprocess_backward(device const float* pos [[buffer(0)]],
     float flatReg = reg2.x;
     // Solid-or-gone: penalty o(1 − o), largest at half-transparent; d/dlogit = (1 − 2o)·o(1 − o).
     gop += reg2.y * (1.0f - 2.0f * o) * o * (1.0f - o);
-    float3 gls = mcmcRegOn * reg.y * s;
+    float3 gls = mcmcRegOn * reg.y * sRaw;
     // Needle penalty: r = longest / MIDDLE axis. Flat discs (two long axes, one tiny) are the normal, desirable
     // shape for surfaces, so the shortest axis must not count — using longest / shortest squashed every disc
     // into faint thin strokes ("painted" splats, 70 % of them nearly transparent). Only the long axis shrinks.
     if (reg.z > 0.0f) {
-        uint ia = s.x >= s.y ? (s.x >= s.z ? 0u : 2u) : (s.y >= s.z ? 1u : 2u);
-        uint ib = s.x <= s.y ? (s.x <= s.z ? 0u : 2u) : (s.y <= s.z ? 1u : 2u);
+        uint ia = sRaw.x >= sRaw.y ? (sRaw.x >= sRaw.z ? 0u : 2u) : (sRaw.y >= sRaw.z ? 1u : 2u);
+        uint ib = sRaw.x <= sRaw.y ? (sRaw.x <= sRaw.z ? 0u : 2u) : (sRaw.y <= sRaw.z ? 1u : 2u);
         if (ia != ib) {   // all three equal → not a needle (and ia == ib would make im out of range)
             uint im = 3u - ia - ib;
-            float r = s[ia] / max(s[im], 1e-12f);
+            float r = sRaw[ia] / max(sRaw[im], 1e-12f);
             if (r > reg.w) { gls[ia] += reg.z * r; }
         }
     }
     // Flatness: share of the smallest axis in the splat's size (s_min² / Σ s²) → discs, whose shortest axis is a
     // well-defined surface normal. d share / d log s_k = 2·share·(δ_k,min − share_k).
     if (flatReg > 0.0f) {
-        float3 e = s * s;
+        float3 e = sRaw * sRaw;
         float E = max(e.x + e.y + e.z, 1e-30f);
         uint im = e.x <= e.y ? (e.x <= e.z ? 0u : 2u) : (e.y <= e.z ? 1u : 2u);
         float sh = e[im] / E;
@@ -1039,8 +1075,8 @@ kernel void preprocess_backward(device const float* pos [[buffer(0)]],
         float Ca = c * idet, Cb = -b * idet, Cc = a * idet;   // conic
         bool aa = (cam.flags & 1) != 0;
         float comp = aa ? sqrt(max(det0, 0.0f) * idet) : 1.0f;
-        // opacity
-        gop += dop * comp * o * (1.0f - o);
+        // opacity (chain rule through 3D filter c3d: d(o·c3d)/dlogit = oEff·(1 − o))
+        gop += dop * comp * oEff * (1.0f - o);
         // conic -> covariance (with dilation)
         float G00 = dconic.x, G01 = 0.5f * dconic.y, G11 = dconic.z;
         // dSigma' = -Cinv * G * Cinv
@@ -1051,7 +1087,7 @@ kernel void preprocess_backward(device const float* pos [[buffer(0)]],
         float D11 = -(P10 * Cb + P11 * Cc);
         float dc00 = D00, dc11 = D11, dc01 = 2.0f * D01;     // scalar (tied) off-diagonal
         if (aa && comp > 1e-8f) {
-            float dLdcomp = dop * o;
+            float dLdcomp = dop * oEff;
             float dcdr = 0.5f / comp;
             float idet2 = idet * idet;
             float ddet0_00 = c11, ddet0_11 = c00, ddet0_01 = -2.0f * c01;
@@ -1123,7 +1159,13 @@ kernel void preprocess_backward(device const float* pos [[buffer(0)]],
             dR[r][cc] = dM[r][cc] * s[cc];
             ds[cc] += dM[r][cc] * Rm[r][cc];
         }
-        gls += ds * s;
+        float3 gLogSeff = ds * s;
+        if (sf2 > 0.0f) {
+            float3 r3d = (sRaw * sRaw) / (s * s);
+            gls += r3d * gLogSeff + (dop * comp * oEff) * (1.0f - r3d);
+        } else {
+            gls += gLogSeff;
+        }
         float w = q.x, x = q.y, y = q.z, z = q.w;
         float gw = 2.0f * (z * (dR[1][0] - dR[0][1]) + y * (dR[0][2] - dR[2][0]) + x * (dR[2][1] - dR[1][2]));
         float gx = 2.0f * (y * (dR[1][0] + dR[0][1]) + z * (dR[2][0] + dR[0][2]) + w * (dR[2][1] - dR[1][2])) - 4.0f * x * (dR[1][1] + dR[2][2]);

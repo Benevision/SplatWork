@@ -39,6 +39,10 @@ struct TrainingConfig: Codable, Equatable {
     /// MCMC adds no splats on a refinement pass where more than this share of the splats is nearly transparent
     /// (opacity ≤ `pruneOpacity`); relocation still runs. 0 = off. Roadmap Q1.
     var antialiased = true
+    /// Mip-Splatting 3D smoothing filter (Yu et al., CVPR 2024): clamps each splat's 3D variance from below
+    /// by the Nyquist interval of the closest training camera that sees it, preventing close-up / off-angle spikes.
+    /// Baked into exported scales and opacities so every viewer renders it identically.
+    var filter3D = false
     var depthWeight: Float = 0.1
     var background: Background = .random
     var initialOpacity: Float = 0.1
@@ -138,7 +142,7 @@ struct TrainingConfig: Codable, Equatable {
         d(.pruneOpacity, &pruneOpacity); d(.lrPosition, &lrPosition); d(.lrPositionFinal, &lrPositionFinal)
         d(.lrColor, &lrColor); d(.lrSHRest, &lrSHRest); d(.lrOpacity, &lrOpacity); d(.lrScale, &lrScale)
         d(.lrRotation, &lrRotation); d(.ssimWeight, &ssimWeight); d(.opacityReg, &opacityReg); d(.scaleReg, &scaleReg)
-        d(.noiseLR, &noiseLR); d(.antialiased, &antialiased); d(.depthWeight, &depthWeight); d(.background, &background)
+        d(.noiseLR, &noiseLR); d(.antialiased, &antialiased); d(.filter3D, &filter3D); d(.depthWeight, &depthWeight); d(.background, &background)
         d(.initialOpacity, &initialOpacity); d(.randomInitCount, &randomInitCount); d(.seed, &seed)
         d(.previewInterval, &previewInterval); d(.evalInterval, &evalInterval)
         d(.transientMasking, &transientMasking); d(.transientSensitivity, &transientSensitivity); d(.transientStart, &transientStart)

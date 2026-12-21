@@ -42,12 +42,13 @@ struct TrainerStatus: Sendable, Equatable {
 }
 
 enum TrainerError: LocalizedError {
-    case noViews, cancelled, outOfMemory(String)
+    case noViews, cancelled, outOfMemory(String), diverged(String)
     var errorDescription: String? {
         switch self {
         case .noViews: return "The dataset has no usable training images."
         case .cancelled: return "Training was cancelled."
         case .outOfMemory(let s): return "Not enough GPU memory: \(s)"
+        case .diverged(let s): return "Training diverged: \(s)"
         }
     }
 }
@@ -101,6 +102,9 @@ final class MetalTrainer: @unchecked Sendable {
     private var p2d: MTLBuffer!, conicO: MTLBuffer!, rgbd: MTLBuffer!, rects: MTLBuffer!
     private var tilesTouched: MTLBuffer!, depthKeys: MTLBuffer!, sortVals: MTLBuffer!
     private var counts: MTLBuffer!, offsets: MTLBuffer!, acc: MTLBuffer!
+    private var filter3dBuf: MTLBuffer!
+    private var filter3dCams: MTLBuffer?
+    private var filter3dCamCount: UInt32 = 0
     private let total: MTLBuffer
     // per-tile-instance
     private var tileKeys: MTLBuffer?, tileVals: MTLBuffer?
@@ -257,6 +261,7 @@ final class MetalTrainer: @unchecked Sendable {
         }
         maxPixels = viewSpecs.map { $0.width * $0.height }.max() ?? 0
         allocPixelBuffers()
+        buildFilter3DCams()
         let skyPhotos = trainSpecs.filter { $0.hasSky }.count
         if config.skybox == "on" || (config.skybox == "auto" && skyPhotos > 0) {
             let u = dataset.manifest.upVector
@@ -333,6 +338,41 @@ final class MetalTrainer: @unchecked Sendable {
         memset(gradStats.contents(), 0, gradStats.length)
         // Resuming a run that learns a skybox: continue from the saved panorama.
         if skybox != nil, let s = cloud.skybox, let t = TrainSkybox(s, ctx: ctx) { skybox = t }
+        if config.filter3D { updateFilter3D() }
+    }
+
+    private struct Filter3DCam { var r0, r1, r2, bounds: SIMD4<Float> }
+
+    private func buildFilter3DCams() {
+        guard config.filter3D, !trainSpecs.isEmpty else { filter3dCams = nil; filter3dCamCount = 0; return }
+        var cams: [Filter3DCam] = []
+        cams.reserveCapacity(trainSpecs.count)
+        for v in trainSpecs {
+            let w2c = v.worldToCam
+            func row(_ r: Int) -> SIMD4<Float> { SIMD4(w2c[0][r], w2c[1][r], w2c[2][r], w2c[3][r]) }
+            let c = v.camera
+            let limx = 1.15 * 0.5 * Float(v.width) / max(c.fx, 1)
+            let limy = 1.15 * 0.5 * Float(v.height) / max(c.fy, 1)
+            cams.append(Filter3DCam(r0: row(0), r1: row(1), r2: row(2), bounds: SIMD4(limx, limy, min(c.fx, c.fy), 0)))
+        }
+        filter3dCams = ctx.device.makeBuffer(bytes: cams, length: MemoryLayout<Filter3DCam>.stride * cams.count, options: .storageModeShared)
+        filter3dCamCount = UInt32(cams.count)
+    }
+
+    /// Recomputes each splat's 3D smoothing variance s_f² = 0.2 / max(f / z)² across all training cameras.
+    private func updateFilter3D() {
+        guard config.filter3D, let camBuf = filter3dCams, filter3dCamCount > 0, n > 0 else { return }
+        var nc = filter3dCamCount, nn = UInt32(n), fv: Float = 0.2
+        let cb = ctx.queue.makeCommandBuffer()!
+        let enc = cb.makeComputeCommandEncoder()!
+        enc.setBuffer(params[0], offset: 0, index: 0)
+        enc.setBuffer(camBuf, offset: 0, index: 1)
+        enc.setBytes(&nc, length: 4, index: 2)
+        enc.setBytes(&nn, length: 4, index: 3)
+        enc.setBytes(&fv, length: 4, index: 4)
+        enc.setBuffer(filter3dBuf, offset: 0, index: 5)
+        enc.dispatch1D(ctx.pipeline("compute_filter3d"), count: n)
+        enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
     }
 
     /// Uses the skybox saved with `g` (or none) as the background, e.g. to evaluate a splat loaded from a file.
@@ -365,6 +405,8 @@ final class MetalTrainer: @unchecked Sendable {
         rects = mk(cap * 16, "rects"); tilesTouched = mk(cap * 4, "tiles"); depthKeys = mk(cap * 4, "dkeys")
         sortVals = mk(cap * 4, "svals"); counts = mk(cap * 4, "counts"); offsets = mk(cap * 4, "offsets")
         acc = mk(cap * 48, "acc")
+        filter3dBuf = mk(cap * 4, "filter3d")
+        memset(filter3dBuf.contents(), 0, cap * 4)
         capacity = cap
     }
 
@@ -637,7 +679,7 @@ final class MetalTrainer: @unchecked Sendable {
 
     private func uniforms(forCamera c: DatasetCamera, worldToCam: simd_float4x4, width: Int, height: Int, shDegree: Int) -> CameraUniforms {
         var u = CameraUniforms.make(worldToCam: worldToCam, intr: SIMD4(c.fx, c.fy, c.cx, c.cy), width: width, height: height, count: n, shDegree: shDegree)
-        u.flags = config.antialiased ? 1 : 0
+        u.flags = (config.antialiased ? 1 : 0) | (config.filter3D ? 4 : 0)
         u.misc = SIMD4(1.0 / 255.0, 0, 0.3, 0)
         return u
     }
@@ -682,6 +724,7 @@ final class MetalTrainer: @unchecked Sendable {
         enc.setBuffer(rgbd, offset: 0, index: 9); enc.setBuffer(rects, offset: 0, index: 10)
         enc.setBuffer(tilesTouched, offset: 0, index: 11); enc.setBuffer(depthKeys, offset: 0, index: 12)
         enc.setBuffer(sortVals, offset: 0, index: 13); enc.setBuffer(alive, offset: 0, index: 14)
+        enc.setBuffer(filter3dBuf, offset: 0, index: 15)
         enc.dispatch1D(ctx.pipeline("train_preprocess"), count: n)
         enc.memoryBarrier(scope: .buffers)
         sorter.encode(enc, keys: depthKeys, vals: sortVals, count: n, bits: 32)
@@ -1043,6 +1086,7 @@ final class MetalTrainer: @unchecked Sendable {
         let binaryOn = config.opacityBinaryReg > 0 && Float(step) >= config.opacityBinaryFrom * Float(config.iterations)
         var reg2 = SIMD4<Float>(config.flatnessReg, binaryOn ? config.opacityBinaryReg : 0, 0, 0) / Float(max(n, 1))
         enc.setBytes(&reg2, length: 16, index: 17)
+        enc.setBuffer(filter3dBuf, offset: 0, index: 18)
         enc.dispatch1D(ctx.pipeline("preprocess_backward"), count: n)
         enc.memoryBarrier(scope: .buffers)
         split("5 preprocess backward")
@@ -1386,17 +1430,29 @@ final class MetalTrainer: @unchecked Sendable {
     // MARK: export
 
     /// Copies the current parameters into a CPU `GaussianCloud`. When `minOpacity` is set, dead splats are
-    /// skipped during the copy so a second full cloud is never allocated for filtering.
+    /// skipped during the copy so a second full cloud is never allocated for filtering. When `config.filter3D`
+    /// is active, the 3D smoothing filter is baked into the exported scales and opacities so every viewer renders
+    /// the exact alias-free model without format changes.
     func snapshot(minOpacity: Float? = nil) -> GaussianCloud {
         paramLock.lock(); defer { paramLock.unlock() }
+        if config.filter3D { updateFilter3D() }
+        let sf2Ptr = config.filter3D ? ptr(filter3dBuf) : nil
         var g = GaussianCloud()
         g.shDegree = config.shDegree
         g.antialiased = config.antialiased
+        func effOpacity(_ i: Int, _ op: UnsafeMutablePointer<Float>, _ sc: UnsafeMutablePointer<Float>) -> Float {
+            let oRaw = 1 / (1 + exp(-op[i]))
+            guard let sf2Ptr, sf2Ptr[i] > 0 else { return oRaw }
+            let sf2 = sf2Ptr[i]
+            let sx = exp(sc[i*3]), sy = exp(sc[i*3+1]), sz = exp(sc[i*3+2])
+            let c3d = (sx / sqrt(sx*sx + sf2)) * (sy / sqrt(sy*sy + sf2)) * (sz / sqrt(sz*sz + sf2))
+            return oRaw * c3d
+        }
         if let thr = minOpacity {
-            let op = ptr(params[3])
+            let op = ptr(params[3]), sc = ptr(params[1])
             var keep: [Int] = []
             keep.reserveCapacity(n)
-            for i in 0..<n { if 1 / (1 + exp(-op[i])) > thr { keep.append(i) } }
+            for i in 0..<n { if effOpacity(i, op, sc) > thr { keep.append(i) } }
             let m = keep.count
             func gatherArr(_ k: Int) -> [Float] {
                 let w = Self.widths[k]
@@ -1410,12 +1466,32 @@ final class MetalTrainer: @unchecked Sendable {
                 return out
             }
             g.positions = gatherArr(0); g.scales = gatherArr(1); g.rotations = gatherArr(2); g.opacities = gatherArr(3); g.sh = gatherArr(4)
+            if let sf2Ptr {
+                for (di, si) in keep.enumerated() where sf2Ptr[si] > 0 {
+                    let sf2 = sf2Ptr[si]
+                    let sx = exp(g.scales[di*3]), sy = exp(g.scales[di*3+1]), sz = exp(g.scales[di*3+2])
+                    let nx = sqrt(sx*sx + sf2), ny = sqrt(sy*sy + sf2), nz = sqrt(sz*sz + sf2)
+                    let c3d = (sx / nx) * (sy / ny) * (sz / nz)
+                    g.scales[di*3] = log(nx); g.scales[di*3+1] = log(ny); g.scales[di*3+2] = log(nz)
+                    g.opacities[di] = GaussianCloud.invSigmoid((1 / (1 + exp(-g.opacities[di]))) * c3d)
+                }
+            }
             if let mean = meanAppearance() { Self.bakeColourCorrection(mean, into: &g.sh, count: m) }
         } else {
             func arr(_ k: Int) -> [Float] {
                 Array(UnsafeBufferPointer(start: params[k].contents().bindMemory(to: Float.self, capacity: n * Self.widths[k]), count: n * Self.widths[k]))
             }
             g.positions = arr(0); g.scales = arr(1); g.rotations = arr(2); g.opacities = arr(3); g.sh = arr(4)
+            if let sf2Ptr {
+                for i in 0..<n where sf2Ptr[i] > 0 {
+                    let sf2 = sf2Ptr[i]
+                    let sx = exp(g.scales[i*3]), sy = exp(g.scales[i*3+1]), sz = exp(g.scales[i*3+2])
+                    let nx = sqrt(sx*sx + sf2), ny = sqrt(sy*sy + sf2), nz = sqrt(sz*sz + sf2)
+                    let c3d = (sx / nx) * (sy / ny) * (sz / nz)
+                    g.scales[i*3] = log(nx); g.scales[i*3+1] = log(ny); g.scales[i*3+2] = log(nz)
+                    g.opacities[i] = GaussianCloud.invSigmoid((1 / (1 + exp(-g.opacities[i]))) * c3d)
+                }
+            }
             if let mean = meanAppearance() { Self.bakeColourCorrection(mean, into: &g.sh, count: n) }
         }
         g.skybox = skybox?.export()
@@ -1480,6 +1556,7 @@ final class MetalTrainer: @unchecked Sendable {
             // stop at 80 % of the run, a reset there left a fifth of the run to rebuild every opacity from 0.01.
             if config.opacityReset && config.opacityResetInterval > 0 && step % config.opacityResetInterval == 0 && step < stop { resetOpacity() }
         }
+        if config.filter3D { updateFilter3D() }
         // Block training no longer kills gaussians that leave the block: the block's cameras also see
         // neighbouring blocks and background, and deleting those splats every pass made training
         // fight itself (PSNR fell while MCMC kept regrowing them). The region only seeds the
@@ -1806,6 +1883,15 @@ final class MetalTrainer: @unchecked Sendable {
         var status = TrainerStatus(totalSteps: config.iterations)
         var emaLoss: Float = 0, emaPSNR: Float = 0
         var lastEvalStep = -1
+        // Divergence guard (ROADMAP milestone 0): stop rather than export a collapsed splat when training PSNR
+        // falls > 4 dB below its running best for two consecutive 500-step checks, loss becomes non-finite, or
+        // more than half the splats drift > 10× sceneExtent from the scene centre.
+        let divGuardOn = ProcessInfo.processInfo.environment["SPLAT_NO_DIVERGENCE_GUARD"] == nil
+        let sceneCenter = dataset.manifest.sceneCenter.count == 3
+            ? SIMD3<Float>(dataset.manifest.sceneCenter[0], dataset.manifest.sceneCenter[1], dataset.manifest.sceneCenter[2])
+            : SIMD3<Float>.zero
+        var bestEmaPSNR: Float = -.infinity
+        var divStrikes = 0
         while step < config.iterations {
             if isCancelled { throw TrainerError.cancelled }
             while isPaused && !isCancelled { Thread.sleep(forTimeInterval: 0.05) }
@@ -1815,6 +1901,36 @@ final class MetalTrainer: @unchecked Sendable {
                 if step % 25 == 0 || step == config.iterations { peakAllocatedBytes = max(peakAllocatedBytes, ctx.device.currentAllocatedSize) }
                 emaLoss = step <= 1 ? l : emaLoss * 0.95 + l * 0.05
                 emaPSNR = step <= 1 ? p : emaPSNR * 0.95 + p * 0.05
+                if divGuardOn && (!l.isFinite || !p.isFinite) {
+                    throw TrainerError.diverged("non-finite loss at step \(step). Try lowering the splat cap or switching to Adaptive.")
+                }
+                if divGuardOn && step >= 2000 && step % 500 == 0 && !recoveringFromReset {
+                    if bestEmaPSNR.isFinite && bestEmaPSNR - emaPSNR > 4.0 {
+                        divStrikes += 1
+                        if divStrikes >= 2 {
+                            throw TrainerError.diverged(String(format: "training PSNR fell %.1f dB below its best (%.1f → %.1f dB at step %d). Try lowering the splat cap or switching to Adaptive.",
+                                                               bestEmaPSNR - emaPSNR, bestEmaPSNR, emaPSNR, step))
+                        }
+                    } else {
+                        divStrikes = 0
+                    }
+                    bestEmaPSNR = max(bestEmaPSNR, emaPSNR)
+                    // Check for out-of-bounds splat drift (sample up to 50k splats).
+                    let bound2 = (10 * sceneExtent) * (10 * sceneExtent)
+                    let posP = ptr(params[0])
+                    let strideN = max(1, n / 50_000)
+                    var sampled = 0, outside = 0
+                    var i = 0
+                    while i < n {
+                        let d = SIMD3(posP[i*3], posP[i*3+1], posP[i*3+2]) - sceneCenter
+                        if !d.x.isFinite || !d.y.isFinite || !d.z.isFinite || simd_length_squared(d) > bound2 { outside += 1 }
+                        sampled += 1; i += strideN
+                    }
+                    if sampled > 0 && Float(outside) / Float(sampled) > 0.5 {
+                        throw TrainerError.diverged(String(format: "%.0f %% of splats left the scene bounds by step %d. Try lowering the splat cap or checking the camera poses.",
+                                                           100 * Float(outside) / Float(sampled), step))
+                    }
+                }
                 if config.evalInterval > 0 && step % config.evalInterval == 0 && !recoveringFromReset {
                     status.evalPSNR = try evaluate()
                     lastEvalStep = step

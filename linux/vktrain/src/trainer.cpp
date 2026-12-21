@@ -871,6 +871,11 @@ int runTraining(const TrainOptions& opt, const TrainConfig& cfg, Control& ctl, E
         double lastScale = 1.0;
         int shDeg = 0;
         double sumForward = 0, sumBackward = 0, sumDensify = 0;
+        // Divergence guard (ROADMAP milestone 0): stop rather than export a collapsed splat.
+        const bool divGuardOn = !std::getenv("SPLAT_NO_DIVERGENCE_GUARD");
+        double divBestPsnr = NAN;
+        int divStrikes = 0;
+        const double divBoundSq = std::pow(10.0 * std::max(sceneScale, 1e-3), 2.0);
 
         // Everything the loop needs to carry on exactly where it stopped (trainer.py save_state).
         auto saveTo = [&](const std::string& path, int64_t step) {
@@ -1171,6 +1176,36 @@ int runTraining(const TrainOptions& opt, const TrainConfig& cfg, Control& ctl, E
                 lossEma = std::isnan(lossEma) ? loss : 0.9 * lossEma + 0.1 * loss;
                 double p = -10 * std::log10(std::max(sqErr, 1e-10));
                 psnrEma = std::isnan(psnrEma) ? p : 0.9 * psnrEma + 0.1 * p;
+                if (divGuardOn && (!std::isfinite(loss) || !std::isfinite(p)))
+                    throw Error(fmt("Training diverged: non-finite loss at step %lld. "
+                                    "Try lowering the splat cap or switching to Adaptive.", (long long)cur));
+                if (divGuardOn && cur >= 2000 && cur % 500 == 0) {
+                    if (!std::isnan(divBestPsnr) && (divBestPsnr - psnrEma) > 4.0) {
+                        divStrikes++;
+                        if (divStrikes >= 2)
+                            throw Error(fmt("Training diverged: training PSNR fell %.1f dB below its best "
+                                            "(%.1f -> %.1f dB at step %lld). Try lowering the splat cap or switching to Adaptive.",
+                                            divBestPsnr - psnrEma, divBestPsnr, psnrEma, (long long)cur));
+                    } else {
+                        divStrikes = 0;
+                    }
+                    divBestPsnr = std::isnan(divBestPsnr) ? psnrEma : std::max(divBestPsnr, psnrEma);
+                    auto pos = gs.read<float>(gs.params[0], size_t(gs.n) * 3);
+                    const int stride = std::max(1, gs.n / 50000);
+                    int sampled = 0, outside = 0;
+                    for (int i = 0; i < gs.n; i += stride) {
+                        double dx = double(pos[size_t(i) * 3]) - ds.center[0];
+                        double dy = double(pos[size_t(i) * 3 + 1]) - ds.center[1];
+                        double dz = double(pos[size_t(i) * 3 + 2]) - ds.center[2];
+                        double d2 = dx * dx + dy * dy + dz * dz;
+                        if (!std::isfinite(d2) || d2 > divBoundSq) outside++;
+                        sampled++;
+                    }
+                    if (sampled > 0 && double(outside) / double(sampled) > 0.5)
+                        throw Error(fmt("Training diverged: %.0f%% of splats left the scene bounds by step %lld. "
+                                        "Try lowering the splat cap or checking the camera poses.",
+                                        100.0 * double(outside) / double(sampled), (long long)cur));
+                }
             }
             if (cfg.evalInterval && nEval && (cur % cfg.evalInterval == 0 || cur == cfg.iterations)) {
                 lastEval = evaluate(shDeg, cur == cfg.iterations);

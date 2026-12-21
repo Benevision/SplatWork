@@ -1194,6 +1194,12 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
         log(f"sparse coverage (photos ~{view_gap:.0f}° apart): not ignoring moving objects — "
             "real scenery would be mistaken for them")
     loss_ema = None
+    # Divergence guard (ROADMAP milestone 0): stop rather than export a collapsed splat.
+    div_guard_on = not os.environ.get("SPLAT_NO_DIVERGENCE_GUARD")
+    div_best_psnr: Optional[float] = None
+    div_strikes = 0
+    div_center = torch.tensor(ds.scene_center, dtype=torch.float32, device=dev)
+    div_bound_sq = float((10.0 * max(scene_scale, 1e-3)) ** 2)
     preview_step = None
     train_start = time.time()
     last_report = 0.0
@@ -1493,6 +1499,31 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
                 mse = torch.mean((pred.detach().clamp(0, 1) - gt) ** 2).item()
             p = -10 * math.log10(max(mse, 1e-10))
             psnr_ema = p if psnr_ema is None else 0.9 * psnr_ema + 0.1 * p
+            if div_guard_on and (not math.isfinite(loss_v) or not math.isfinite(p)):
+                raise RuntimeError(
+                    f"Training diverged: non-finite loss at step {cur}. "
+                    "Try lowering the splat cap or switching to Adaptive.")
+            if div_guard_on and cur >= 2000 and cur % 500 == 0:
+                if div_best_psnr is not None and (div_best_psnr - psnr_ema) > 4.0:
+                    div_strikes += 1
+                    if div_strikes >= 2:
+                        raise RuntimeError(
+                            f"Training diverged: training PSNR fell {div_best_psnr - psnr_ema:.1f} dB below its best "
+                            f"({div_best_psnr:.1f} -> {psnr_ema:.1f} dB at step {cur}). "
+                            "Try lowering the splat cap or switching to Adaptive.")
+                else:
+                    div_strikes = 0
+                div_best_psnr = psnr_ema if div_best_psnr is None else max(div_best_psnr, psnr_ema)
+                with torch.no_grad():
+                    m_pts = params["means"].data
+                    stride = max(1, int(m_pts.shape[0]) // 50000)
+                    sub = m_pts[::stride].float()
+                    d2 = ((sub - div_center) ** 2).sum(dim=1)
+                    outside = float((~torch.isfinite(d2) | (d2 > div_bound_sq)).float().mean().item())
+                if outside > 0.5:
+                    raise RuntimeError(
+                        f"Training diverged: {100.0 * outside:.0f}% of splats left the scene bounds by step {cur}. "
+                        "Try lowering the splat cap or checking the camera poses.")
 
         if cfg.evalInterval and eval_views and (cur % cfg.evalInterval == 0 or cur == cfg.iterations):
             last_eval_psnr = evaluate(sh_degree)
