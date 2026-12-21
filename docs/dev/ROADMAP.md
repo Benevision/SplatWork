@@ -77,18 +77,19 @@ Do them in order. Each has a "done when" that can be checked.
 
 ### Milestone 0 — Measure (first; about a week)
 
-- [ ] **Benchmark suite** `tools/eval/bench.py`: four fixed scenes from `Sample datasets/` (Bedroom LiDAR capture,
-      the drone survey, one phone video, one 360° clip) plus the van capture that exposed the MCMC collapse. For
-      each: solve, train with each preset, on each trainer available on the machine.
-- [ ] It records held-out PSNR / SSIM / LPIPS, the novel-view score (`tools/eval/novel_views.py`: holdout-sector
-      PSNR, mean opacity, fraction of splats under 0.05 opacity), photos placed, solve time, training time, steps
-      per second, splat count, peak RAM and VRAM.
-- [ ] `tools/eval/baselines.json` committed with today's numbers for Mac (Metal) and the RTX 4080 (gsplat, Vulkan).
-      A `--check` mode fails when quality drops more than 0.3 dB or time rises more than 10 %.
+- [x] **Benchmark suite** `tools/eval/bench.py`: stdlib-only runner accepting `.splatcapture` bundles (zero-copy
+      symlinks) and prepared datasets across `smoke`, `balanced`, and `high` profiles, scoring ordinary held-out and
+      `--low-split` views, reopen-PLY parity, LiDAR depth/normal geometry, splat shape indicators (faint share,
+      needles), wall time, steps/s, and peak memory footprint. *Done 2026-12-21 for Metal; PC worker support still
+      to wire.*
+- [x] `tools/eval/baselines.json` committed with today's Mac (Metal, `smoke` profile on room and van ordinary + low
+      splits) numbers. `--check` fails when quality drops more than 0.3 dB, reopen PLY diverges > 0.15 dB, or time
+      rises more than 10 %. *(RTX 4080 gsplat/Vulkan rows still to add from the PC.)*
 - [ ] Runs by hand before every default change and release; nightly on the RTX 4080 when the queue is idle.
-- [ ] **Divergence guard** in all three trainers: stop and report (or roll back to the last checkpoint) when
-      training PSNR falls more than 4 dB below its running best, or when more than a set share of splats leave the
-      scene bounds. A collapsed run must never be exported as a finished splat.
+- [x] **Divergence guard** in all three trainers (Metal `MetalTrainer.swift`, gsplat `trainer.py`, Vulkan
+      `trainer.cpp`): stops with an actionable error instead of exporting a collapsed splat when loss is non-finite,
+      when training PSNR falls > 4 dB below its running best for two consecutive 500-step checks (after step 2,000),
+      or when > 50 % of sampled splats drift beyond 10 × `sceneExtent`. *Done 2026-12-21.*
 - [ ] Measure or delete the four unmeasured options.
 
 Done when: the baseline table exists for both machines and `--check` passes twice in a row.
@@ -186,6 +187,11 @@ Adopt in this order; each is one measured change. Reimplement from the papers.
       important splats so growth can continue). This is where Spirula and LichtFeld have both converged. MCMC as
       shipped trails adaptive by about 3 dB on the van even when stable.
 - [ ] **Mip-Splatting 3D smoothing filter** (the trainers have only the 2D dilation), and an initial-scale clamp.
+      *2026-12-21: implemented on Metal (`filter3D`, off by default, baked into exported PLY scales/opacities) with
+      analytic backward and GPU `compute_filter3d`. Measured on 445-photo room capture (2,000 steps, 600 k):
+      `19.09` vs `19.10 dB` held-out (reopen exact `19.09 dB`, same `1m 38s` wall time, `2,208 MB` peak, depth
+      AbsRel `0.0444`, normal median `10.4°`). Still to measure at 30k steps / close-up views and port to gsplat
+      and Vulkan before enabling.*
 - [ ] **Appearance:** evaluate PPISP (physically based per-image correction, in gsplat and 3dgrut) against the
       bilateral grid; keep one. It must not be able to absorb scene colour (Q7), and block runs need one shared
       reference.

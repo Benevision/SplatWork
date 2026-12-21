@@ -6,6 +6,23 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **Viewer: Near clip, Near fade, and angle-spread Coverage.** The Display inspector and `SplatStudio --render` now
+  provide `Near clip` (default `0.02`) and `Near fade` (default `0.08`) sliders to smoothly fade oversized foreground
+  floaters when inspecting off-angle views. Coverage mode (`Coverage.swift`, audit E2) now accounts for the 3D angular
+  spread of cameras seeing each splat (5°–25° ramp), so surfaces photographed many times from a single direction are
+  flagged rather than shown as well covered.
+- **Divergence guard across all three trainers** (Metal, gsplat, Vulkan; ROADMAP milestone 0). Training now aborts
+  with a clear message instead of exporting a collapsed splat if loss becomes non-finite, training PSNR falls more
+  than 4 dB below its running best across two consecutive 500-step checks, or more than half of splats leave
+  10 × `sceneExtent`.
+- **Milestone 0 regression benchmark (`tools/eval/bench.py` + `tools/eval/baselines.json`).** Zero-dependency Python
+  benchmark harness measuring ordinary and low-view held-out PSNR, reopen-PLY parity, LiDAR depth/normal geometry,
+  faint/needle shares, training time, and peak RAM, with `--check` regression gates (−0.3 dB PSNR / +10 % time /
+  0.15 dB reopen mismatch).
+- **Metal trainer: optional Mip-Splatting 3D smoothing filter (`filter3D`, off by default).** Computes per-splat 3D
+  Nyquist variance on GPU (`compute_filter3d`), applies exact analytic gradients, and bakes the filter into exported
+  PLY scales/opacities (room 2k-step check: `19.09` vs `19.10 dB`, exact `19.09 dB` reopen, zero runtime overhead).
+
 - **Mac / iPhone trainer memory overhaul (flat ~2 GB footprint instead of growing to 29–34 GB).** Photos now stream
   from disk through a bounded LRU cache (`256 MB` Mac / `64 MB` iPhone) with a reusable `MTLBuffer` pool and background
   prefetch instead of holding every decoded photo and progressive pyramid level in unified memory; per-step and per-eval
