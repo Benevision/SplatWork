@@ -250,23 +250,59 @@ enum PLYCodec {
         for p in ["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"] { header += "property float \(p)\n" }
         header += "end_header\n"
         let floatsPer = 9 + restPerChannel * 3 + 8
-        var body = [Float](repeating: 0, count: g.count * floatsPer)
-        body.withUnsafeMutableBufferPointer { o in
-            for i in 0..<g.count {
-                var k = i * floatsPer
-                o[k] = g.positions[i*3]; o[k+1] = g.positions[i*3+1]; o[k+2] = g.positions[i*3+2]
-                k += 6 // normals zero
-                let b = i * GaussianCloud.shStride
-                o[k] = g.sh[b]; o[k+1] = g.sh[b+1]; o[k+2] = g.sh[b+2]; k += 3
-                for ch in 0..<3 { for j in 0..<restPerChannel { o[k] = g.sh[b + (j + 1) * 3 + ch]; k += 1 } }
-                o[k] = g.opacities[i]; k += 1
-                o[k] = g.scales[i*3]; o[k+1] = g.scales[i*3+1]; o[k+2] = g.scales[i*3+2]; k += 3
-                o[k] = g.rotations[i*4]; o[k+1] = g.rotations[i*4+1]; o[k+2] = g.rotations[i*4+2]; o[k+3] = g.rotations[i*4+3]
-            }
+        let rowBytes = floatsPer * 4
+        // Stream in ~4 MB chunks to a sibling temp file, then atomically replace `url`. Avoids holding both a
+        // full-file `[Float]` and a full-file `Data` in RAM simultaneously (~744 MB peak for 1.5 M splats).
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString.prefix(8))")
+        var completed = false
+        defer { if !completed { try? fm.removeItem(at: tmp) } }
+        guard fm.createFile(atPath: tmp.path, contents: nil) else {
+            throw FormatError.invalid("cannot create \(url.lastPathComponent)")
         }
-        var data = Data(header.utf8)
-        body.withUnsafeBytes { data.append(contentsOf: $0) }
-        try data.write(to: url, options: .atomic)
+        let fh = try FileHandle(forWritingTo: tmp)
+        do {
+            try fh.write(contentsOf: Data(header.utf8))
+            let chunkCount = max(1, (4 * 1024 * 1024) / max(rowBytes, 1))
+            var chunk = [Float](repeating: 0, count: min(max(g.count, 1), chunkCount) * floatsPer)
+            var i = 0
+            while i < g.count {
+                let batch = min(chunkCount, g.count - i)
+                chunk.withUnsafeMutableBufferPointer { o in
+                    for m in 0..<batch {
+                        let gi = i + m
+                        var k = m * floatsPer
+                        o[k] = g.positions[gi*3]; o[k+1] = g.positions[gi*3+1]; o[k+2] = g.positions[gi*3+2]
+                        o[k+3] = 0; o[k+4] = 0; o[k+5] = 0 // normals zero
+                        k += 6
+                        let b = gi * GaussianCloud.shStride
+                        o[k] = g.sh[b]; o[k+1] = g.sh[b+1]; o[k+2] = g.sh[b+2]; k += 3
+                        for ch in 0..<3 { for j in 0..<restPerChannel { o[k] = g.sh[b + (j + 1) * 3 + ch]; k += 1 } }
+                        o[k] = g.opacities[gi]; k += 1
+                        o[k] = g.scales[gi*3]; o[k+1] = g.scales[gi*3+1]; o[k+2] = g.scales[gi*3+2]; k += 3
+                        o[k] = g.rotations[gi*4]; o[k+1] = g.rotations[gi*4+1]; o[k+2] = g.rotations[gi*4+2]; o[k+3] = g.rotations[gi*4+3]
+                    }
+                }
+                let byteLen = batch * rowBytes
+                try chunk.withUnsafeBytes { raw in
+                    let slice = UnsafeRawBufferPointer(start: raw.baseAddress, count: byteLen)
+                    try fh.write(contentsOf: slice)
+                }
+                i += batch
+            }
+            try fh.close()
+        } catch {
+            try? fh.close()
+            throw error
+        }
+        if fm.fileExists(atPath: url.path) {
+            _ = try fm.replaceItemAt(url, withItemAt: tmp)
+        } else {
+            try fm.moveItem(at: tmp, to: url)
+        }
+        completed = true
     }
 
     static func readPointCloud(url: URL) throws -> PointCloud {

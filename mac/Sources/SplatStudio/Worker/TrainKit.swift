@@ -235,6 +235,7 @@ public final class TrainKitJob: @unchecked Sendable {
                                             elapsed: s.elapsed, eta: s.eta, phase: s.phase))
             })
             onPhase("Writing result")
+            t.releaseBuffers()
             let up = dataset.manifest.upVector.count == 3
                 ? SIMD3<Float>(dataset.manifest.upVector[0], dataset.manifest.upVector[1], dataset.manifest.upVector[2])
                 : Orientation.standardUp

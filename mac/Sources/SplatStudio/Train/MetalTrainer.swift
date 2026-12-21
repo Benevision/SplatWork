@@ -65,9 +65,12 @@ final class MetalTrainer: @unchecked Sendable {
     /// Appearance correction was requested but switched off because every photo has the same exposure.
     private(set) var appearanceAutoOff = false
     let dataset: PreparedDataset
-    private(set) var views: [TrainView] = []
-    private var trainViews: [TrainView] = []
-    private var evalViews: [TrainView] = []
+    private(set) var viewSpecs: [ViewSpec] = []
+    private var trainSpecs: [ViewSpec] = []
+    private var evalSpecs: [ViewSpec] = []
+    private var imageStore: ViewImageStore!
+    private var renderOut: MTLBuffer?
+    private var lastProgressiveFactor = 1
 
     // parameters: 0 pos(3) 1 logScale(3) 2 quat(4) 3 opacityLogit(1) 4 sh(48)
     static let widths = [3, 3, 4, 1, 48]
@@ -115,7 +118,6 @@ final class MetalTrainer: @unchecked Sendable {
     /// Correction used for views without their own (held-out views): the average learned one (see meanAppearance).
     private var apHoldout: MTLBuffer?
     private var apM1: [Float] = [], apM2: [Float] = [], apSteps: [Int] = [], apInit: [Float] = []
-    private var viewIndex: [ObjectIdentifier: Int] = [:]
     /// Learned skybox (config.skybox): background of every pixel = panorama(view direction). nil = constant background.
     private(set) var skybox: TrainSkybox?
     /// dL/dT_final per pixel when the skybox is on (sky_backward → rasterize_backward).
@@ -162,6 +164,23 @@ final class MetalTrainer: @unchecked Sendable {
     private var order: [Int] = []
     private var orderPos = 0
     private(set) var step = 0
+
+    /// SPLAT_TRAIN_MEMLOG: prints the process footprint (what macOS counts against RAM and swap) and the GPU
+    /// allocation at each phase, to find where a run peaks.
+    private let memLogOn = ProcessInfo.processInfo.environment["SPLAT_TRAIN_MEMLOG"] != nil
+    func memLog(_ phase: String) {
+        guard memLogOn else { return }
+        fputs(String(format: "memphase: %@  footprint %.0f MB  GPU allocated %.0f MB\n", phase,
+                     Double(MetalTrainer.footprintBytes()) / 1_048_576, Double(ctx.device.currentAllocatedSize) / 1_048_576), stderr)
+    }
+    static func footprintBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+        }
+        return kr == KERN_SUCCESS ? info.phys_footprint : 0
+    }
     private var sceneExtent: Float = 1
     private var lastStats = (loss: Float(0), psnr: Float(0))
     private var adamStep = 0
@@ -222,20 +241,23 @@ final class MetalTrainer: @unchecked Sendable {
                 progress("Predicted depth unavailable (\(error.localizedDescription)); training without it")
             }
         }
+        memLog("before images")
         progress("Loading images")
-        views = try TrainingDataLoader.load(dataset: dataset, config: config, ctx: ctx, priors: priors) { _ in }
-        trainViews = views.filter { !$0.holdout }
-        evalViews = views.filter { $0.holdout }
-        if trainViews.isEmpty { trainViews = views }
-        guard !trainViews.isEmpty else { throw TrainerError.noViews }
-        medianViewGap = Self.medianNearestViewGap(trainViews.map { $0.camera }, sceneExtent: sceneExtent)
+        viewSpecs = try TrainingDataLoader.loadSpecs(dataset: dataset, config: config, ctx: ctx, priors: priors)
+        imageStore = ViewImageStore(ctx: ctx)
+        memLog("images loaded")
+        trainSpecs = viewSpecs.filter { !$0.holdout }
+        evalSpecs = viewSpecs.filter { $0.holdout }
+        if trainSpecs.isEmpty { trainSpecs = viewSpecs }
+        guard !trainSpecs.isEmpty else { throw TrainerError.noViews }
+        medianViewGap = Self.medianNearestViewGap(trainSpecs.map { $0.camera }, sceneExtent: sceneExtent)
         transientEnabled = config.transientMasking && medianViewGap <= Double(config.transientMaxViewGap)
         if config.transientMasking && !transientEnabled {
             progress(String(format: "Sparse coverage (photos ~%.0f° apart): not ignoring moving objects, real scenery would be mistaken for them", medianViewGap))
         }
-        maxPixels = views.map { $0.width * $0.height }.max() ?? 0
+        maxPixels = viewSpecs.map { $0.width * $0.height }.max() ?? 0
         allocPixelBuffers()
-        let skyPhotos = trainViews.filter { $0.sky != nil }.count
+        let skyPhotos = trainSpecs.filter { $0.hasSky }.count
         if config.skybox == "on" || (config.skybox == "auto" && skyPhotos > 0) {
             let u = dataset.manifest.upVector
             let up = u.count == 3 ? SIMD3<Float>(u[0], u[1], u[2]) : SIMD3<Float>(0, -1, 0)
@@ -259,7 +281,7 @@ final class MetalTrainer: @unchecked Sendable {
     /// live, instead of being faked by huge hazy splats at the edge or floaters in front of the cameras.
     private func addBackgroundShell(_ g0: GaussianCloud, count n: Int) -> GaussianCloud {
         var g = g0
-        let cams = trainViews.map { $0.camera.center }
+        let cams = trainSpecs.map { $0.camera.center }
         let centre = cams.isEmpty ? SIMD3<Float>(dataset.manifest.sceneCenter[0], dataset.manifest.sceneCenter[1], dataset.manifest.sceneCenter[2])
             : cams.reduce(SIMD3<Float>(repeating: 0), +) / Float(cams.count)
         let r = 3 * sceneExtent
@@ -360,7 +382,7 @@ final class MetalTrainer: @unchecked Sendable {
     private func allocPixelBuffers() {
         let hw = maxPixels
         var tiles = 1
-        for v in views {
+        for v in viewSpecs {
             let tx: Int = (v.width + 15) / 16, ty: Int = (v.height + 15) / 16
             tiles = max(tiles, tx * ty)
         }
@@ -372,7 +394,7 @@ final class MetalTrainer: @unchecked Sendable {
         mu = ctx.buffer(hw * 15 * 4, label: "mu"); dmaps = ctx.buffer(hw * 9 * 4, label: "dmaps")
         rawImg = ctx.buffer(hw * 12, label: "rawImg"); apGrad = ctx.buffer(64, label: "apGrad")
         skyDT = ctx.buffer(hw * 4, label: "skyDT")
-        if config.appearanceCorrection || config.bilateralGrid, Self.exposureLocked(views.map(\.camera)) {
+        if config.appearanceCorrection || config.bilateralGrid, Self.exposureLocked(viewSpecs.map(\.camera)) {
             // Locked exposure (SplatWork Capture): nothing to correct, and the extra freedom costs held-out quality
             // (bedroom, 8k: 21.20 dB with correction, 22.21 dB without) and drifts colours too bright.
             // The local colour grid is covered too, as in the gsplat and Vulkan trainers, which train these
@@ -395,7 +417,7 @@ final class MetalTrainer: @unchecked Sendable {
     private var bgUpdates = 0
 
     private func setupBilagrid() {
-        let nv = views.count, G = Self.bgSize, cell = 8 * 16 * 16
+        let nv = viewSpecs.count, G = Self.bgSize, cell = 8 * 16 * 16
         let buf = ctx.buffer(max(nv, 1) * G * 4, label: "bilagrid")
         let p = buf.contents().bindMemory(to: Float.self, capacity: nv * G)
         memset(buf.contents(), 0, nv * G * 4)
@@ -412,7 +434,7 @@ final class MetalTrainer: @unchecked Sendable {
         guard let bgGrid, let bgGrad else { return }
         let G = Self.bgSize, W = 16, H = 16, D = 8
         let g = bgGrad.contents().bindMemory(to: Float.self, capacity: G)
-        let p = bgGrid.contents().bindMemory(to: Float.self, capacity: views.count * G).advanced(by: vi * G)
+        let p = bgGrid.contents().bindMemory(to: Float.self, capacity: viewSpecs.count * G).advanced(by: vi * G)
         var grad = [Float](repeating: 0, count: G)
         for i in 0..<G { grad[i] = g[i].isFinite ? g[i] : 0 }
         // TV: weight · Σ_dims mean((g[i+1] − g[i])²)
@@ -444,9 +466,9 @@ final class MetalTrainer: @unchecked Sendable {
     private func pinBilagridMean() {
         guard let bgGrid else { return }
         let G = Self.bgSize, cell = 8 * 16 * 16
-        let train = views.indices.filter { !views[$0].holdout }
+        let train = viewSpecs.indices.filter { !viewSpecs[$0].holdout }
         guard !train.isEmpty else { return }
-        let p = bgGrid.contents().bindMemory(to: Float.self, capacity: views.count * G)
+        let p = bgGrid.contents().bindMemory(to: Float.self, capacity: viewSpecs.count * G)
         var mean = [Float](repeating: 0, count: G)
         for v in train { for i in 0..<G { mean[i] += p[v * G + i] } }
         let inv = 1 / Float(train.count)
@@ -474,17 +496,24 @@ final class MetalTrainer: @unchecked Sendable {
 
     /// Uncorrected render of a few training views against the photos: brightness ratio (masked-in pixels) and PSNR.
     func uncorrectedCheck() throws -> (brightness: Double, psnr: Float)? {
-        guard !trainViews.isEmpty else { return nil }
-        let every = max(1, trainViews.count / 8)
+        guard !trainSpecs.isEmpty else { return nil }
+        let every = max(1, trainSpecs.count / 8)
+        let sample = Swift.stride(from: 0, to: trainSpecs.count, by: every).prefix(8).map { trainSpecs[$0] }
+        imageStore.prefetch(sample.prefix(4).map { ($0, 1) })
         var lumR: Double = 0, lumT: Double = 0, psum: Float = 0, c = 0
-        for v in Swift.stride(from: 0, to: trainViews.count, by: every).prefix(8).map({ trainViews[$0] }) {
-            guard let r = try render(view: v) else { continue }
-            psum += r.mse > 0 ? -10 * log10(r.mse) : 99; c += 1
-            let px = v.width * v.height, ch = max(3, r.pixels.count / max(px, 1))
-            let t = v.target.contents().bindMemory(to: UInt8.self, capacity: px * 4)
-            for i in Swift.stride(from: 0, to: px, by: 7) where t[i * 4 + 3] > 127 {
-                lumR += Double(r.pixels[i * ch]) + Double(r.pixels[i * ch + 1]) + Double(r.pixels[i * ch + 2])
-                lumT += Double(t[i * 4]) + Double(t[i * 4 + 1]) + Double(t[i * 4 + 2])
+        for (idx, spec) in sample.enumerated() {
+            if idx + 1 < sample.count { imageStore.prefetch(sample[(idx + 1)..<min(sample.count, idx + 4)].map { ($0, 1) }) }
+            try autoreleasepool {
+                try imageStore.withView(spec) { v in
+                    guard let r = try render(view: v) else { return }
+                    psum += r.mse > 0 ? -10 * log10(r.mse) : 99; c += 1
+                    let px = v.width * v.height, ch = max(3, r.pixels.count / max(px, 1))
+                    let t = v.target.contents().bindMemory(to: UInt8.self, capacity: px * 4)
+                    for i in Swift.stride(from: 0, to: px, by: 7) where t[i * 4 + 3] > 127 {
+                        lumR += Double(r.pixels[i * ch]) + Double(r.pixels[i * ch + 1]) + Double(r.pixels[i * ch + 2])
+                        lumT += Double(t[i * 4]) + Double(t[i * 4 + 1]) + Double(t[i * 4 + 2])
+                    }
+                }
             }
         }
         guard c > 0, lumT > 0 else { return nil }
@@ -518,7 +547,7 @@ final class MetalTrainer: @unchecked Sendable {
 
     private func resetBilagrid() {
         guard let bgGrid else { return }
-        let nv = views.count, G = Self.bgSize, cell = 8 * 16 * 16
+        let nv = viewSpecs.count, G = Self.bgSize, cell = 8 * 16 * 16
         let p = bgGrid.contents().bindMemory(to: Float.self, capacity: nv * G)
         memset(bgGrid.contents(), 0, nv * G * 4)
         for v in 0..<nv { for k in [0, 5, 10] { for c in 0..<cell { p[v * G + k * cell + c] = 1 } } }
@@ -535,14 +564,13 @@ final class MetalTrainer: @unchecked Sendable {
     }
 
     private func setupAppearance() {
-        let nv = views.count
+        let nv = viewSpecs.count
         apParams = ctx.buffer(max(nv, 1) * 48, label: "appearance")
         apM1 = Array(repeating: 0, count: nv * 12); apM2 = apM1; apSteps = Array(repeating: 0, count: nv)
-        viewIndex = Dictionary(uniqueKeysWithValues: views.enumerated().map { (ObjectIdentifier($0.element), $0.offset) })
-        let exps = views.compactMap { $0.camera.exposure }.filter { $0 > 0 }.sorted()
+        let exps = viewSpecs.compactMap { $0.camera.exposure }.filter { $0 > 0 }.sorted()
         let ref = exps.isEmpty ? nil : exps[exps.count / 2]
         let p = apParams.contents().bindMemory(to: Float.self, capacity: nv * 12)
-        for (i, v) in views.enumerated() {
+        for (i, v) in viewSpecs.enumerated() {
             var gain: Float = 1
             if let ref, let e = v.camera.exposure, e > 0 { gain = min(3, max(1.0 / 3, Float(pow(e / ref, 1 / 2.2)))) }
             let base = i * 12
@@ -559,20 +587,20 @@ final class MetalTrainer: @unchecked Sendable {
     /// that drifted the bedroom splat 10–30 levels too bright. Exports bake this average in, and held-out views
     /// are rendered with it, so the splat looks like a typical photo of the capture.
     func meanAppearance() -> [Float]? {
-        guard config.appearanceCorrection, let apParams, !views.isEmpty, apInit.count == views.count * 12 else { return nil }
-        let p = apParams.contents().bindMemory(to: Float.self, capacity: views.count * 12)
+        guard config.appearanceCorrection, let apParams, !viewSpecs.isEmpty, apInit.count == viewSpecs.count * 12 else { return nil }
+        let p = apParams.contents().bindMemory(to: Float.self, capacity: viewSpecs.count * 12)
         var m = [Float](repeating: 0, count: 12)
-        for i in views.indices {
+        for i in viewSpecs.indices {
             let g = max(apInit[i * 12], 1e-3)   // exposure seed gain (diagonal)
             for k in 0..<12 { m[k] += p[i * 12 + k] / g }
         }
-        return m.map { $0 / Float(views.count) }
+        return m.map { $0 / Float(viewSpecs.count) }
     }
 
     /// Adam on one view's 12 correction parameters, after the GPU has reduced their gradient.
     private func updateAppearance(view i: Int) {
         let g = apGrad.contents().bindMemory(to: Float.self, capacity: 12)
-        let p = apParams.contents().bindMemory(to: Float.self, capacity: views.count * 12)
+        let p = apParams.contents().bindMemory(to: Float.self, capacity: viewSpecs.count * 12)
         if (0..<12).contains(where: { !g[$0].isFinite }) {
             if Self.debugAppearance {
                 let pr = (0..<12).map { String(format: "%.3f", p[i * 12 + $0]) }.joined(separator: " ")
@@ -601,40 +629,47 @@ final class MetalTrainer: @unchecked Sendable {
     /// The learned correction of each photo (row-major 3×3 + offset), e.g. for inspection.
     var appearanceCorrections: [[Float]] {
         guard let apParams else { return [] }
-        let p = apParams.contents().bindMemory(to: Float.self, capacity: views.count * 12)
-        return (0..<views.count).map { i in (0..<12).map { p[i * 12 + $0] } }
+        let p = apParams.contents().bindMemory(to: Float.self, capacity: viewSpecs.count * 12)
+        return (0..<viewSpecs.count).map { i in (0..<12).map { p[i * 12 + $0] } }
     }
 
     // MARK: per-view helpers
 
-    private func uniforms(for v: TrainView, shDegree: Int) -> CameraUniforms {
-        let c = v.camera
-        var u = CameraUniforms.make(worldToCam: v.worldToCam, intr: SIMD4(c.fx, c.fy, c.cx, c.cy), width: v.width, height: v.height, count: n, shDegree: shDegree)
+    private func uniforms(forCamera c: DatasetCamera, worldToCam: simd_float4x4, width: Int, height: Int, shDegree: Int) -> CameraUniforms {
+        var u = CameraUniforms.make(worldToCam: worldToCam, intr: SIMD4(c.fx, c.fy, c.cx, c.cy), width: width, height: height, count: n, shDegree: shDegree)
         u.flags = config.antialiased ? 1 : 0
         u.misc = SIMD4(1.0 / 255.0, 0, 0.3, 0)
         return u
     }
 
-    private func rasterParams(for v: TrainView, bg: SIMD3<Float>) -> RasterParams {
+    private func uniforms(for v: TrainView, shDegree: Int) -> CameraUniforms {
+        uniforms(forCamera: v.camera, worldToCam: v.worldToCam, width: v.width, height: v.height, shDegree: shDegree)
+    }
+
+    private func rasterParams(width: Int, height: Int, hasDepth: Bool, bg: SIMD3<Float>) -> RasterParams {
         var rp = RasterParams()
-        rp.width = UInt32(v.width); rp.height = UInt32(v.height)
-        rp.tilesX = UInt32((v.width + 15) / 16); rp.tilesY = UInt32((v.height + 15) / 16)
+        rp.width = UInt32(width); rp.height = UInt32(height)
+        rp.tilesX = UInt32((width + 15) / 16); rp.tilesY = UInt32((height + 15) / 16)
         rp.bg = SIMD4(bg, 0)
         rp.absGrad = config.absGrad && config.strategy == .adaptive ? 1 : 0
-        rp.hasDepth = (v.depth != nil && config.depthWeight > 0 && !v.depthPredicted) ? 1 : 0
+        rp.hasDepth = hasDepth ? 1 : 0
         rp.numGaussians = UInt32(n)
         rp.step = UInt32(step)
         rp.ssimWeight = config.ssimWeight
         rp.depthWeight = config.depthWeight
-        rp.invNumPixels = 1 / Float(v.width * v.height)
+        rp.invNumPixels = 1 / Float(width * height)
         rp.pad = config.depthEdgeAware ? 1 : 0   // edge-aware depth flag (loss_grad)
         return rp
+    }
+
+    private func rasterParams(for v: TrainView, bg: SIMD3<Float>) -> RasterParams {
+        rasterParams(width: v.width, height: v.height, hasDepth: v.depth != nil && config.depthWeight > 0 && !v.depthPredicted, bg: bg)
     }
 
     private var activeSHDegree: Int { min(config.shDegree, step / max(config.shDegreeInterval, 1)) }
 
     /// Forward pass up to rasterisation. Returns false if nothing is visible.
-    private func encodeForward(view v: TrainView, u: inout CameraUniforms, rp: inout RasterParams) throws -> Bool {
+    private func encodeForward(u: inout CameraUniforms, rp: inout RasterParams) throws -> Bool {
         // Phase 1: preprocess + depth sort + count scan (needs CPU readback of the total).
         let cb = ctx.queue.makeCommandBuffer()!
         let enc = cb.makeComputeCommandEncoder()!
@@ -675,7 +710,7 @@ final class MetalTrainer: @unchecked Sendable {
     }
     private var tileCount = 0
 
-    private func encodeRaster(_ enc: MTLComputeCommandEncoder, v: TrainView, rp: inout RasterParams, peak: MTLBuffer? = nil) {
+    private func encodeRaster(_ enc: MTLComputeCommandEncoder, rp: inout RasterParams, peak: MTLBuffer? = nil) {
         let m = tileCount
         let numTiles = Int(rp.tilesX * rp.tilesY)
         enc.setBuffer(sortVals, offset: 0, index: 0); enc.setBuffer(offsets, offset: 0, index: 1)
@@ -779,14 +814,25 @@ final class MetalTrainer: @unchecked Sendable {
 
     // MARK: training step
 
-    private func nextView() -> TrainView {
+    private func nextViewSpec() -> ViewSpec {
         if orderPos >= order.count {
-            order = Array(0..<trainViews.count)
+            order = Array(0..<trainSpecs.count)
             for i in stride(from: order.count - 1, to: 0, by: -1) { order.swapAt(i, Int(rng.next() % UInt64(i + 1))) }
             orderPos = 0
         }
-        defer { orderPos += 1 }
-        return trainViews[order[orderPos]]
+        let spec = trainSpecs[order[orderPos]]
+        orderPos += 1
+        // Prefetch the next few views of the shuffled order while the GPU runs this step.
+        let lookahead = min(6, order.count - orderPos)
+        if lookahead > 0 {
+            var upcoming: [(ViewSpec, Int)] = []
+            upcoming.reserveCapacity(lookahead)
+            for k in 0..<lookahead {
+                upcoming.append((trainSpecs[order[orderPos + k]], progressiveFactor(at: step + 1 + k)))
+            }
+            imageStore.prefetch(upcoming)
+        }
+        return spec
     }
 
     private func positionLR() -> Float {
@@ -794,75 +840,32 @@ final class MetalTrainer: @unchecked Sendable {
         return exp(log(config.lrPosition) * (1 - t) + log(config.lrPositionFinal) * t) * sceneExtent
     }
 
-    /// Runs one optimisation step. Returns (loss, psnr) of this step's view.
     /// Coarse-to-fine (config.progressiveResolution): ¼ resolution for the first sixth of the densification
     /// window, ½ for the next sixth, then full — early steps only need coarse structure and run several times faster.
-    private func progressiveFactor() -> Int {
+    private func progressiveFactor(at s: Int) -> Int {
         guard config.progressiveResolution else { return 1 }
         let half = max(config.densifyStop, 1) / 2
-        return step < half / 3 ? 4 : (step < 2 * half / 3 ? 2 : 1)
-    }
-
-    /// The view at 1/`factor` resolution (built once: box-filtered photo and mask, scaled intrinsics, same depth).
-    private func level(_ v: TrainView, _ factor: Int) -> TrainView {
-        guard factor > 1 else { return v }
-        if let c = v.levels[factor] { return c }
-        let w = max(8, v.width / factor), h = max(8, v.height / factor)
-        let src = v.target.contents().bindMemory(to: UInt8.self, capacity: v.width * v.height * 4)
-        let buf = ctx.buffer(w * h * 4, label: "target/\(factor)")
-        let dst = buf.contents().bindMemory(to: UInt8.self, capacity: w * h * 4)
-        for y in 0..<h {
-            for x in 0..<w {
-                var acc = SIMD4<UInt32>(repeating: 0)
-                for dy in 0..<factor {
-                    let row = (y * factor + dy) * v.width
-                    for dx in 0..<factor {
-                        let o = (row + x * factor + dx) * 4
-                        acc &+= SIMD4(UInt32(src[o]), UInt32(src[o + 1]), UInt32(src[o + 2]), UInt32(src[o + 3]))
-                    }
-                }
-                let d = (y * w + x) * 4, nn = UInt32(factor * factor)
-                dst[d] = UInt8(acc.x / nn); dst[d + 1] = UInt8(acc.y / nn); dst[d + 2] = UInt8(acc.z / nn); dst[d + 3] = UInt8(acc.w / nn)
-            }
-        }
-        var c = v.camera
-        let sx = Float(w) / Float(v.width), sy = Float(h) / Float(v.height)
-        c.fx *= sx; c.fy *= sy; c.cx = (c.cx + 0.5) * sx - 0.5; c.cy = (c.cy + 0.5) * sy - 0.5
-        c.width = w; c.height = h
-        let child = TrainView(camera: c, width: w, height: h, target: buf, depth: v.depth, depthSize: v.depthSize, holdout: v.holdout)
-        child.depthPredicted = v.depthPredicted
-        if let sky = v.sky {
-            let ss = sky.contents().bindMemory(to: UInt8.self, capacity: v.width * v.height)
-            let sb = ctx.buffer(w * h, label: "sky/\(factor)")
-            let sd = sb.contents().bindMemory(to: UInt8.self, capacity: w * h)
-            var cnt = 0
-            for y in 0..<h {
-                for x in 0..<w {
-                    var a = 0
-                    for dy in 0..<factor { for dx in 0..<factor { a += Int(ss[(y * factor + dy) * v.width + x * factor + dx]) } }
-                    let m = UInt8(a / (factor * factor))
-                    sd[y * w + x] = m
-                    if m > 127 { cnt += 1 }
-                }
-            }
-            child.sky = sb; child.skyCount = cnt
-        }
-        if let i = viewIndex[ObjectIdentifier(v)] { viewIndex[ObjectIdentifier(child)] = i }   // same colour correction
-        v.levels[factor] = child
-        return child
+        return s < half / 3 ? 4 : (s < 2 * half / 3 ? 2 : 1)
     }
 
     @discardableResult
     func trainStep() throws -> (Float, Float) {
         paramLock.lock(); defer { paramLock.unlock() }
-        let v = level(nextView(), progressiveFactor())
+        let f = progressiveFactor(at: step)
+        if f != lastProgressiveFactor {
+            imageStore.evictOtherFactors(keeping: f)
+            lastProgressiveFactor = f
+        }
+        let spec = nextViewSpec()
         let bg: SIMD3<Float>
         switch config.background {
         case .black: bg = .zero
         case .white: bg = .one
         case .random: bg = SIMD3(rng.uniform(), rng.uniform(), rng.uniform())
         }
-        let r = try forwardBackward(view: v, bg: bg, optimize: true)
+        let r = try imageStore.withView(spec, factor: f) { v in
+            try forwardBackward(view: v, bg: bg, optimize: true)
+        }
         step += 1
         let td = CACurrentMediaTime()
         try densifyIfNeeded()
@@ -877,16 +880,16 @@ final class MetalTrainer: @unchecked Sendable {
     /// Test hook: loss and analytic gradients for one view, parameters unchanged.
     func debugGradients(viewIndex: Int) throws -> (loss: Float, grads: [[Float]]) {
         paramLock.lock(); defer { paramLock.unlock() }
-        let r = try forwardBackward(view: views[viewIndex], bg: .zero, optimize: false)
+        let r = try imageStore.withView(viewSpecs[viewIndex]) { v in try forwardBackward(view: v, bg: .zero, optimize: false) }
         let g = (0..<5).map { k in Array(UnsafeBufferPointer(start: ptr(grads[k]), count: n * Self.widths[k])) }
         return (r.0, g)
     }
     func debugLoss(viewIndex: Int) throws -> Float {
         paramLock.lock(); defer { paramLock.unlock() }
-        return try forwardBackward(view: views[viewIndex], bg: .zero, optimize: false).0
+        return try imageStore.withView(viewSpecs[viewIndex]) { v in try forwardBackward(view: v, bg: .zero, optimize: false).0 }
     }
     func debugParamPointer(_ k: Int) -> UnsafeMutablePointer<Float> { ptr(params[k]) }
-    func debugImage(_ c: Int) -> [Float] { let hw = views[0].width * views[0].height; return Array(UnsafeBufferPointer(start: ptr(img).advanced(by: c * hw), count: hw)) }
+    func debugImage(_ c: Int) -> [Float] { let hw = viewSpecs[0].width * viewSpecs[0].height; return Array(UnsafeBufferPointer(start: ptr(img).advanced(by: c * hw), count: hw)) }
     func debugRanges() -> [UInt32] { Array(UnsafeBufferPointer(start: ranges.contents().bindMemory(to: UInt32.self, capacity: 24), count: 24)) }
     func debugTileInfo() -> (m: Int, keys: [UInt32], vals: [UInt32]) {
         let k = tileKeys!.contents().bindMemory(to: UInt32.self, capacity: tileCount), v = tileVals!.contents().bindMemory(to: UInt32.self, capacity: tileCount)
@@ -912,7 +915,7 @@ final class MetalTrainer: @unchecked Sendable {
         var rp = rasterParams(for: v, bg: skybox != nil ? .zero : bg)
         if skybox != nil { rp.sky = 1 }
         let tf0 = CACurrentMediaTime()
-        guard try encodeForward(view: v, u: &u, rp: &rp) else { return (0, 0) }
+        guard try encodeForward(u: &u, rp: &rp) else { return (0, 0) }
         if Self.profiling { profile("1 preprocess+depth sort+scan", CACurrentMediaTime() - tf0) }
         var cb = ctx.queue.makeCommandBuffer()!
         var enc = cb.makeComputeCommandEncoder()!
@@ -922,10 +925,10 @@ final class MetalTrainer: @unchecked Sendable {
             profile(name, cb.gpuEndTime - cb.gpuStartTime)
             cb = ctx.queue.makeCommandBuffer()!; enc = cb.makeComputeCommandEncoder()!
         }
-        encodeRaster(enc, v: v, rp: &rp)
+        encodeRaster(enc, rp: &rp)
         encodeSkyComposite(enc, v: v, rp: &rp)
-        let apIndex = config.appearanceCorrection ? viewIndex[ObjectIdentifier(v)] : nil
-        let bgIndex = (config.bilateralGrid && optimize && !v.holdout) ? viewIndex[ObjectIdentifier(v)] : nil
+        let apIndex = (config.appearanceCorrection && v.viewIdx >= 0) ? v.viewIdx : nil
+        let bgIndex = (config.bilateralGrid && optimize && !v.holdout && v.viewIdx >= 0) ? v.viewIdx : nil
         if let bi = bgIndex, let bgGrid {
             enc.setBuffer(img, offset: 0, index: 0); enc.setBuffer(rawImg, offset: 0, index: 1)
             enc.setBuffer(bgGrid, offset: bi * Self.bgSize * 4, index: 2)
@@ -1141,17 +1144,17 @@ final class MetalTrainer: @unchecked Sendable {
     private func renderUnlocked(view v: TrainView, background: SIMD3<Float> = .zero) throws -> (pixels: [UInt8], mse: Float)? {
         var u = uniforms(for: v, shDegree: activeSHDegree)
         var rp = rasterParams(for: v, bg: skybox != nil ? .zero : background)
-        guard try encodeForward(view: v, u: &u, rp: &rp) else { return nil }
+        guard try encodeForward(u: &u, rp: &rp) else { return nil }
         let cb = ctx.queue.makeCommandBuffer()!
         let enc = cb.makeComputeCommandEncoder()!
-        encodeRaster(enc, v: v, rp: &rp)
+        encodeRaster(enc, rp: &rp)
         encodeSkyComposite(enc, v: v, rp: &rp)   // held-out views too: the learned sky is the backdrop
         // Training views: their own colour correction. Held-out views: the average one (what exports bake in),
         // so evaluation during training scores what the exported splat will look like. For a splat loaded from
         // a file (--eval) the average is the identity.
         if config.appearanceCorrection, let apParams {
             var buf: MTLBuffer? = nil, offset = 0
-            if let ai = viewIndex[ObjectIdentifier(v)] { buf = apParams; offset = ai * 48 }
+            if v.viewIdx >= 0 && v.viewIdx < viewSpecs.count { buf = apParams; offset = v.viewIdx * 48 }
             else if let m = meanAppearance(), let hb = apHoldout {
                 hb.contents().bindMemory(to: Float.self, capacity: 12).update(from: m, count: 12); buf = hb
             }
@@ -1165,7 +1168,9 @@ final class MetalTrainer: @unchecked Sendable {
             }
         }
         encodeLoss(enc, v: v, rp: &rp)
-        let out = ctx.buffer(v.width * v.height * 4)
+        let need = v.width * v.height * 4
+        if renderOut == nil || renderOut!.length < need { renderOut = ctx.buffer(need, label: "renderOut") }
+        let out = renderOut!
         enc.setBuffer(img, offset: 0, index: 0); enc.setBuffer(out, offset: 0, index: 1)
         enc.setBytes(&rp, length: MemoryLayout<RasterParams>.stride, index: 2)
         dispatch2D(enc, "render_to_rgba8", v.width, v.height)
@@ -1173,7 +1178,7 @@ final class MetalTrainer: @unchecked Sendable {
         cb.commit(); cb.waitUntilCompleted()
         let s = stats.contents().bindMemory(to: Float.self, capacity: 16)
         let mse = s[2] / Float(v.width * v.height * 3)
-        let px = Array(UnsafeBufferPointer(start: out.contents().bindMemory(to: UInt8.self, capacity: v.width * v.height * 4), count: v.width * v.height * 4))
+        let px = Array(UnsafeBufferPointer(start: out.contents().bindMemory(to: UInt8.self, capacity: need), count: need))
         return (px, mse)
     }
 
@@ -1184,18 +1189,19 @@ final class MetalTrainer: @unchecked Sendable {
         step = config.shDegreeInterval * (config.shDegree + 1)
         let peak = ctx.buffer(max(n, 1) * 4, label: "peak")
         memset(peak.contents(), 0, max(n, 1) * 4)
-        let all = trainViews + evalViews
+        let all = trainSpecs + evalSpecs
         for (k, v) in all.enumerated() {
-            paramLock.lock()
-            var u = uniforms(for: v, shDegree: activeSHDegree)
-            var rp = rasterParams(for: v, bg: .zero)
-            if try encodeForward(view: v, u: &u, rp: &rp) {
-                let cb = ctx.queue.makeCommandBuffer()!
-                let enc = cb.makeComputeCommandEncoder()!
-                encodeRaster(enc, v: v, rp: &rp, peak: peak)
-                enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            try autoreleasepool {
+                paramLock.lock(); defer { paramLock.unlock() }
+                var u = uniforms(forCamera: v.camera, worldToCam: v.worldToCam, width: v.width, height: v.height, shDegree: activeSHDegree)
+                var rp = rasterParams(width: v.width, height: v.height, hasDepth: false, bg: .zero)
+                if try encodeForward(u: &u, rp: &rp) {
+                    let cb = ctx.queue.makeCommandBuffer()!
+                    let enc = cb.makeComputeCommandEncoder()!
+                    encodeRaster(enc, rp: &rp, peak: peak)
+                    enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+                }
             }
-            paramLock.unlock()
             progress?(Double(k + 1) / Double(max(all.count, 1)))
         }
         let p = peak.contents().bindMemory(to: Float.self, capacity: n)
@@ -1212,28 +1218,29 @@ final class MetalTrainer: @unchecked Sendable {
         let m = max(n, 1)
         let peak = ctx.buffer(m * 4, label: "peak"), viewPeak = ctx.buffer(m * 4, label: "view peak"), views = ctx.buffer(m * 4, label: "views")
         memset(peak.contents(), 0, m * 4); memset(views.contents(), 0, m * 4)
-        let all = trainViews + evalViews
+        let all = trainSpecs + evalSpecs
         var thr = viewThreshold, nn = UInt32(n)
         for (k, v) in all.enumerated() {
-            paramLock.lock()
-            var u = uniforms(for: v, shDegree: activeSHDegree)
-            var rp = rasterParams(for: v, bg: .zero)
-            if try encodeForward(view: v, u: &u, rp: &rp) {
-                let cb = ctx.queue.makeCommandBuffer()!
-                let enc = cb.makeComputeCommandEncoder()!
-                enc.setBuffer(viewPeak, offset: 0, index: 0); enc.set(UInt32(n), 1)
-                enc.dispatch1D(ctx.pipeline("zero_float"), count: n)
-                enc.memoryBarrier(scope: .buffers)
-                encodeRaster(enc, v: v, rp: &rp, peak: viewPeak)
-                enc.memoryBarrier(scope: .buffers)
-                enc.setComputePipelineState(ctx.pipeline("peak_accumulate"))
-                enc.setBuffer(viewPeak, offset: 0, index: 0); enc.setBuffer(peak, offset: 0, index: 1)
-                enc.setBuffer(views, offset: 0, index: 2)
-                enc.setBytes(&thr, length: 4, index: 3); enc.setBytes(&nn, length: 4, index: 4)
-                enc.dispatch1D(ctx.pipeline("peak_accumulate"), count: n)
-                enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            try autoreleasepool {
+                paramLock.lock(); defer { paramLock.unlock() }
+                var u = uniforms(forCamera: v.camera, worldToCam: v.worldToCam, width: v.width, height: v.height, shDegree: activeSHDegree)
+                var rp = rasterParams(width: v.width, height: v.height, hasDepth: false, bg: .zero)
+                if try encodeForward(u: &u, rp: &rp) {
+                    let cb = ctx.queue.makeCommandBuffer()!
+                    let enc = cb.makeComputeCommandEncoder()!
+                    enc.setBuffer(viewPeak, offset: 0, index: 0); enc.set(UInt32(n), 1)
+                    enc.dispatch1D(ctx.pipeline("zero_float"), count: n)
+                    enc.memoryBarrier(scope: .buffers)
+                    encodeRaster(enc, rp: &rp, peak: viewPeak)
+                    enc.memoryBarrier(scope: .buffers)
+                    enc.setComputePipelineState(ctx.pipeline("peak_accumulate"))
+                    enc.setBuffer(viewPeak, offset: 0, index: 0); enc.setBuffer(peak, offset: 0, index: 1)
+                    enc.setBuffer(views, offset: 0, index: 2)
+                    enc.setBytes(&thr, length: 4, index: 3); enc.setBytes(&nn, length: 4, index: 4)
+                    enc.dispatch1D(ctx.pipeline("peak_accumulate"), count: n)
+                    enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+                }
             }
-            paramLock.unlock()
             progress?(Double(k + 1) / Double(max(all.count, 1)))
         }
         return (Array(UnsafeBufferPointer(start: peak.contents().bindMemory(to: Float.self, capacity: n), count: n)),
@@ -1245,8 +1252,14 @@ final class MetalTrainer: @unchecked Sendable {
         load(g)
         useSkybox(of: g)
         step = config.shDegreeInterval * (config.shDegree + 1)
-        for v in trainViews + evalViews {
-            if let r = try render(view: v) { try body(v.camera, v.width, v.height, r.pixels) }
+        let all = trainSpecs + evalSpecs
+        for (idx, spec) in all.enumerated() {
+            if idx + 1 < all.count { imageStore.prefetch(all[(idx + 1)..<min(all.count, idx + 5)].map { ($0, 1) }) }
+            try autoreleasepool {
+                try imageStore.withView(spec) { v in
+                    if let r = try render(view: v) { try body(v.camera, v.width, v.height, r.pixels) }
+                }
+            }
         }
     }
 
@@ -1259,18 +1272,23 @@ final class MetalTrainer: @unchecked Sendable {
         load(g)
         useSkybox(of: g)
         step = config.shDegreeInterval * (config.shDegree + 1)
-        let set = evalViews.isEmpty ? Array(trainViews.prefix(8)) : evalViews
+        let set = evalSpecs.isEmpty ? Array(trainSpecs.prefix(8)) : evalSpecs
         var per: [Float] = [], names: [String] = [], failed: [String] = []
         if let dir { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
-        for v in set {
-            if let r = try render(view: v) {
-                per.append(r.mse > 0 ? -10 * log10(r.mse) : 99); names.append(v.camera.image)
-                if let dir {
-                    try SystemBenchmark.writeJPEG(r.pixels, width: v.width, height: v.height,
-                                                  to: dir.appendingPathComponent((v.camera.image as NSString).lastPathComponent))
+        for (idx, spec) in set.enumerated() {
+            if idx + 1 < set.count { imageStore.prefetch(set[(idx + 1)..<min(set.count, idx + 5)].map { ($0, 1) }) }
+            try autoreleasepool {
+                try imageStore.withView(spec) { v in
+                    if let r = try render(view: v) {
+                        per.append(r.mse > 0 ? -10 * log10(r.mse) : 99); names.append(v.camera.image)
+                        if let dir {
+                            try SystemBenchmark.writeJPEG(r.pixels, width: v.width, height: v.height,
+                                                          to: dir.appendingPathComponent((v.camera.image as NSString).lastPathComponent))
+                        }
+                    }
+                    else { failed.append(v.camera.image) }   // nothing rendered (e.g. every splat behind / outside the view)
                 }
             }
-            else { failed.append(v.camera.image) }   // nothing rendered (e.g. every splat behind / outside the view)
         }
         return (per.isEmpty ? 0 : per.reduce(0, +) / Float(per.count), per, names, failed)
     }
@@ -1284,60 +1302,65 @@ final class MetalTrainer: @unchecked Sendable {
         load(g)
         useSkybox(of: g)
         step = config.shDegreeInterval * (config.shDegree + 1)
-        let set = (evalViews.isEmpty ? Array(trainViews.prefix(8)) : evalViews).filter { $0.depth != nil }
+        let set = (evalSpecs.isEmpty ? Array(trainSpecs.prefix(8)) : evalSpecs).filter { $0.depth != nil }
         var relSum = 0.0, relN = 0, deltaN = 0, angles: [Float] = [], used = 0
-        for v in set {
-            paramLock.lock(); defer { paramLock.unlock() }
-            guard (try renderUnlocked(view: v)) != nil, let dbuf = v.depth else { continue }
-            let w = v.width, h = v.height, hw = w * h
-            let planes = img.contents().bindMemory(to: Float.self, capacity: hw * 4)
-            let T = finalT.contents().bindMemory(to: Float.self, capacity: hw)
-            let dw = Int(v.depthSize.x), dh = Int(v.depthSize.y)
-            let sensor = dbuf.contents().bindMemory(to: Float.self, capacity: dw * dh)
-            // Rendered depth sampled at the sensor grid (nearest render pixel to each sensor pixel centre).
-            var rend = [Float](repeating: .nan, count: dw * dh)
-            for y in 0..<dh { for x in 0..<dw {
-                let px = min(w - 1, Int((Float(x) + 0.5) * Float(w) / Float(dw))), py = min(h - 1, Int((Float(y) + 0.5) * Float(h) / Float(dh)))
-                let pid = py * w + px, a = 1 - T[pid]
-                if a > 0.5 { rend[y * dw + x] = planes[3 * hw + pid] / a }
-            } }
-            for i in 0..<(dw * dh) {
-                let t = sensor[i], r = rend[i]
-                guard t > 0, t.isFinite, r.isFinite, r > 0 else { continue }
-                relSum += Double(abs(r - t) / t); relN += 1
-                if max(r / t, t / r) < 1.05 { deltaN += 1 }
+        for (idx, spec) in set.enumerated() {
+            if idx + 1 < set.count { imageStore.prefetch(set[(idx + 1)..<min(set.count, idx + 5)].map { ($0, 1) }) }
+            try autoreleasepool {
+                try imageStore.withView(spec) { v in
+                    paramLock.lock(); defer { paramLock.unlock() }
+                    guard (try renderUnlocked(view: v)) != nil, let dbuf = v.depth else { return }
+                    let w = v.width, h = v.height, hw = w * h
+                    let planes = img.contents().bindMemory(to: Float.self, capacity: hw * 4)
+                    let T = finalT.contents().bindMemory(to: Float.self, capacity: hw)
+                    let dw = Int(v.depthSize.x), dh = Int(v.depthSize.y)
+                    let sensor = dbuf.contents().bindMemory(to: Float.self, capacity: dw * dh)
+                    // Rendered depth sampled at the sensor grid (nearest render pixel to each sensor pixel centre).
+                    var rend = [Float](repeating: .nan, count: dw * dh)
+                    for y in 0..<dh { for x in 0..<dw {
+                        let px = min(w - 1, Int((Float(x) + 0.5) * Float(w) / Float(dw))), py = min(h - 1, Int((Float(y) + 0.5) * Float(h) / Float(dh)))
+                        let pid = py * w + px, a = 1 - T[pid]
+                        if a > 0.5 { rend[y * dw + x] = planes[3 * hw + pid] / a }
+                    } }
+                    for i in 0..<(dw * dh) {
+                        let t = sensor[i], r = rend[i]
+                        guard t > 0, t.isFinite, r.isFinite, r > 0 else { continue }
+                        relSum += Double(abs(r - t) / t); relN += 1
+                        if max(r / t, t / r) < 1.05 { deltaN += 1 }
+                    }
+                    // Normals by central differences on the sensor grid (intrinsics scaled to it).
+                    let fx = v.camera.fx * Float(dw) / Float(w), fy = v.camera.fy * Float(dh) / Float(h)
+                    let cx = (v.camera.cx + 0.5) * Float(dw) / Float(w) - 0.5, cy = (v.camera.cy + 0.5) * Float(dh) / Float(h) - 0.5
+                    func point(_ z: Float, _ x: Int, _ y: Int) -> SIMD3<Float> { SIMD3((Float(x) - cx) / fx * z, (Float(y) - cy) / fy * z, z) }
+                    func normal(_ d: (Int) -> Float, _ x: Int, _ y: Int) -> SIMD3<Float>? {
+                        let zl = d(y * dw + x - 1), zr = d(y * dw + x + 1), zu = d((y - 1) * dw + x), zd = d((y + 1) * dw + x), z0 = d(y * dw + x)
+                        guard [zl, zr, zu, zd, z0].allSatisfy({ $0 > 0 && $0.isFinite }) else { return nil }
+                        // skip depth discontinuities: only smooth neighbourhoods (surfaces), within 5 % of the centre
+                        guard [zl, zr, zu, zd].allSatisfy({ abs($0 - z0) < 0.05 * z0 }) else { return nil }
+                        let n = simd_cross(point(zr, x + 1, y) - point(zl, x - 1, y), point(zd, x, y + 1) - point(zu, x, y - 1))
+                        let l = simd_length(n); return l > 0 ? n / l : nil
+                    }
+                    var nsImg = [UInt8](repeating: 0, count: dw * dh * 4), nrImg = nsImg
+                    func paint(_ img: inout [UInt8], _ i: Int, _ n: SIMD3<Float>) {
+                        let c = (n * -1 + 1) * 127.5   // facing the camera: normals point back towards it
+                        img[i * 4] = UInt8(max(0, min(255, c.x))); img[i * 4 + 1] = UInt8(max(0, min(255, c.y))); img[i * 4 + 2] = UInt8(max(0, min(255, c.z))); img[i * 4 + 3] = 255
+                    }
+                    for y in 1..<(dh - 1) { for x in 1..<(dw - 1) {
+                        let ns = normal({ sensor[$0] }, x, y), nr = normal({ rend[$0] }, x, y)
+                        if let ns { paint(&nsImg, y * dw + x, ns) }
+                        if let nr { paint(&nrImg, y * dw + x, nr) }
+                        guard let ns, let nr else { continue }
+                        angles.append(acos(min(1, abs(simd_dot(ns, nr)))) * 180 / .pi)
+                    } }
+                    if let dir {
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        let stem = ((v.camera.image as NSString).lastPathComponent as NSString).deletingPathExtension
+                        try SystemBenchmark.writeJPEG(nsImg, width: dw, height: dh, to: dir.appendingPathComponent(stem + "_sensor.jpg"))
+                        try SystemBenchmark.writeJPEG(nrImg, width: dw, height: dh, to: dir.appendingPathComponent(stem + "_render.jpg"))
+                    }
+                    used += 1
+                }
             }
-            // Normals by central differences on the sensor grid (intrinsics scaled to it).
-            let fx = v.camera.fx * Float(dw) / Float(w), fy = v.camera.fy * Float(dh) / Float(h)
-            let cx = (v.camera.cx + 0.5) * Float(dw) / Float(w) - 0.5, cy = (v.camera.cy + 0.5) * Float(dh) / Float(h) - 0.5
-            func point(_ z: Float, _ x: Int, _ y: Int) -> SIMD3<Float> { SIMD3((Float(x) - cx) / fx * z, (Float(y) - cy) / fy * z, z) }
-            func normal(_ d: (Int) -> Float, _ x: Int, _ y: Int) -> SIMD3<Float>? {
-                let zl = d(y * dw + x - 1), zr = d(y * dw + x + 1), zu = d((y - 1) * dw + x), zd = d((y + 1) * dw + x), z0 = d(y * dw + x)
-                guard [zl, zr, zu, zd, z0].allSatisfy({ $0 > 0 && $0.isFinite }) else { return nil }
-                // skip depth discontinuities: only smooth neighbourhoods (surfaces), within 5 % of the centre
-                guard [zl, zr, zu, zd].allSatisfy({ abs($0 - z0) < 0.05 * z0 }) else { return nil }
-                let n = simd_cross(point(zr, x + 1, y) - point(zl, x - 1, y), point(zd, x, y + 1) - point(zu, x, y - 1))
-                let l = simd_length(n); return l > 0 ? n / l : nil
-            }
-            var nsImg = [UInt8](repeating: 0, count: dw * dh * 4), nrImg = nsImg
-            func paint(_ img: inout [UInt8], _ i: Int, _ n: SIMD3<Float>) {
-                let c = (n * -1 + 1) * 127.5   // facing the camera: normals point back towards it
-                img[i * 4] = UInt8(max(0, min(255, c.x))); img[i * 4 + 1] = UInt8(max(0, min(255, c.y))); img[i * 4 + 2] = UInt8(max(0, min(255, c.z))); img[i * 4 + 3] = 255
-            }
-            for y in 1..<(dh - 1) { for x in 1..<(dw - 1) {
-                let ns = normal({ sensor[$0] }, x, y), nr = normal({ rend[$0] }, x, y)
-                if let ns { paint(&nsImg, y * dw + x, ns) }
-                if let nr { paint(&nrImg, y * dw + x, nr) }
-                guard let ns, let nr else { continue }
-                angles.append(acos(min(1, abs(simd_dot(ns, nr)))) * 180 / .pi)
-            } }
-            if let dir {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let stem = ((v.camera.image as NSString).lastPathComponent as NSString).deletingPathExtension
-                try SystemBenchmark.writeJPEG(nsImg, width: dw, height: dh, to: dir.appendingPathComponent(stem + "_sensor.jpg"))
-                try SystemBenchmark.writeJPEG(nrImg, width: dw, height: dh, to: dir.appendingPathComponent(stem + "_render.jpg"))
-            }
-            used += 1
         }
         guard relN > 0 else { return nil }
         angles.sort()
@@ -1347,28 +1370,65 @@ final class MetalTrainer: @unchecked Sendable {
     }
 
     func evaluate() throws -> Float {
-        let set = evalViews.isEmpty ? Array(trainViews.prefix(8)) : evalViews
+        let set = evalSpecs.isEmpty ? Array(trainSpecs.prefix(8)) : evalSpecs
         var sum: Float = 0, c = 0
-        for v in set {
-            if let r = try render(view: v) { sum += r.mse > 0 ? -10 * log10(r.mse) : 99; c += 1 }
+        for (idx, spec) in set.enumerated() {
+            if idx + 1 < set.count { imageStore.prefetch(set[(idx + 1)..<min(set.count, idx + 5)].map { ($0, 1) }) }
+            try autoreleasepool {
+                try imageStore.withView(spec) { v in
+                    if let r = try render(view: v) { sum += r.mse > 0 ? -10 * log10(r.mse) : 99; c += 1 }
+                }
+            }
         }
         return c > 0 ? sum / Float(c) : 0
     }
 
     // MARK: export
 
-    func snapshot() -> GaussianCloud {
+    /// Copies the current parameters into a CPU `GaussianCloud`. When `minOpacity` is set, dead splats are
+    /// skipped during the copy so a second full cloud is never allocated for filtering.
+    func snapshot(minOpacity: Float? = nil) -> GaussianCloud {
         paramLock.lock(); defer { paramLock.unlock() }
         var g = GaussianCloud()
         g.shDegree = config.shDegree
         g.antialiased = config.antialiased
-        func arr(_ k: Int) -> [Float] {
-            Array(UnsafeBufferPointer(start: params[k].contents().bindMemory(to: Float.self, capacity: n * Self.widths[k]), count: n * Self.widths[k]))
+        if let thr = minOpacity {
+            let op = ptr(params[3])
+            var keep: [Int] = []
+            keep.reserveCapacity(n)
+            for i in 0..<n { if 1 / (1 + exp(-op[i])) > thr { keep.append(i) } }
+            let m = keep.count
+            func gatherArr(_ k: Int) -> [Float] {
+                let w = Self.widths[k]
+                let src = params[k].contents().bindMemory(to: Float.self, capacity: n * w)
+                var out = [Float](repeating: 0, count: m * w)
+                out.withUnsafeMutableBufferPointer { dst in
+                    for (di, si) in keep.enumerated() {
+                        for j in 0..<w { dst[di * w + j] = src[si * w + j] }
+                    }
+                }
+                return out
+            }
+            g.positions = gatherArr(0); g.scales = gatherArr(1); g.rotations = gatherArr(2); g.opacities = gatherArr(3); g.sh = gatherArr(4)
+            if let mean = meanAppearance() { Self.bakeColourCorrection(mean, into: &g.sh, count: m) }
+        } else {
+            func arr(_ k: Int) -> [Float] {
+                Array(UnsafeBufferPointer(start: params[k].contents().bindMemory(to: Float.self, capacity: n * Self.widths[k]), count: n * Self.widths[k]))
+            }
+            g.positions = arr(0); g.scales = arr(1); g.rotations = arr(2); g.opacities = arr(3); g.sh = arr(4)
+            if let mean = meanAppearance() { Self.bakeColourCorrection(mean, into: &g.sh, count: n) }
         }
-        g.positions = arr(0); g.scales = arr(1); g.rotations = arr(2); g.opacities = arr(3); g.sh = arr(4)
-        if let m = meanAppearance() { Self.bakeColourCorrection(m, into: &g.sh, count: n) }
         g.skybox = skybox?.export()
         return g
+    }
+
+    /// Releases cached decoded images and large training-only GPU buffers (call after `run()` when done with this trainer).
+    func releaseBuffers() {
+        imageStore?.clearAll()
+        renderOut = nil
+        tileKeys = nil; tileVals = nil; tileCapacity = 0
+        normalBuf = nil
+        grads = []; m1 = []; m2 = []
     }
 
     /// colour' = M·colour + b applied to SH colours (colour = Σ b_k·sh_k + 0.5, sh stored [coef][rgb], 16 coefs):
@@ -1533,41 +1593,45 @@ final class MetalTrainer: @unchecked Sendable {
     private var errScoreStep = -1_000_000
 
     private func refreshErrorScores() throws {
-        guard config.errorDrivenDensify, step - errScoreStep >= 500, !trainViews.isEmpty else { return }
+        guard config.errorDrivenDensify, step - errScoreStep >= 500, !trainSpecs.isEmpty else { return }
         errScoreStep = step
         let counts = ctx.buffer(max(n, 1) * 4, label: "errCount")
         memset(counts.contents(), 0, max(n, 1) * 4)
-        for _ in 0..<min(10, trainViews.count) {
-            let v = trainViews[Int(rng.next() % UInt64(trainViews.count))]
-            guard let r = try renderUnlocked(view: v) else { continue }
-            let hw = v.width * v.height
-            let tgt = v.target.contents().bindMemory(to: UInt8.self, capacity: hw * 4)
-            var err = [UInt8](repeating: 0, count: hw), hist = [Int](repeating: 0, count: 256)
-            r.pixels.withUnsafeBufferPointer { px in
-                for p in 0..<hw where tgt[p * 4 + 3] >= 128 {            // masked-out pixels never count
-                    let o = p * 4
-                    let e = (abs(Int(px[o]) - Int(tgt[o])) + abs(Int(px[o + 1]) - Int(tgt[o + 1])) + abs(Int(px[o + 2]) - Int(tgt[o + 2]))) / 3
-                    err[p] = UInt8(min(e, 255)); hist[min(e, 255)] += 1
+        for _ in 0..<min(10, trainSpecs.count) {
+            let spec = trainSpecs[Int(rng.next() % UInt64(trainSpecs.count))]
+            try autoreleasepool {
+                try imageStore.withView(spec) { v in
+                    guard let r = try renderUnlocked(view: v) else { return }
+                    let hw = v.width * v.height
+                    let tgt = v.target.contents().bindMemory(to: UInt8.self, capacity: hw * 4)
+                    var err = [UInt8](repeating: 0, count: hw), hist = [Int](repeating: 0, count: 256)
+                    r.pixels.withUnsafeBufferPointer { px in
+                        for p in 0..<hw where tgt[p * 4 + 3] >= 128 {            // masked-out pixels never count
+                            let o = p * 4
+                            let e = (abs(Int(px[o]) - Int(tgt[o])) + abs(Int(px[o + 1]) - Int(tgt[o + 1])) + abs(Int(px[o + 2]) - Int(tgt[o + 2]))) / 3
+                            err[p] = UInt8(min(e, 255)); hist[min(e, 255)] += 1
+                        }
+                    }
+                    // threshold at the 90th percentile of this view's error (at least 4/255, so a near-perfect view adds nothing)
+                    let total = hist.reduce(0, +)
+                    var acc = 0, thr = 255
+                    for b in stride(from: 255, through: 0, by: -1) { acc += hist[b]; if acc >= total / 10 { thr = b; break } }
+                    thr = max(thr, 4)
+                    let hot = ctx.buffer(hw, label: "hot")
+                    let hp = hot.contents().bindMemory(to: UInt8.self, capacity: hw)
+                    for p in 0..<hw { hp[p] = err[p] >= thr ? 1 : 0 }
+                    // The tile lists of renderUnlocked are still in place: count contributions over the hot pixels.
+                    var rp = rasterParams(for: v, bg: .zero)
+                    let cb = ctx.queue.makeCommandBuffer()!, enc = cb.makeComputeCommandEncoder()!
+                    enc.setComputePipelineState(ctx.pipeline("rasterize_errcount"))
+                    enc.setBuffer(ranges, offset: 0, index: 0); enc.setBuffer(tileVals!, offset: 0, index: 1)
+                    enc.setBuffer(p2d, offset: 0, index: 2); enc.setBuffer(conicO, offset: 0, index: 3)
+                    enc.setBytes(&rp, length: MemoryLayout<RasterParams>.stride, index: 5)
+                    enc.setBuffer(counts, offset: 0, index: 9); enc.setBuffer(hot, offset: 0, index: 10)
+                    enc.dispatchThreadgroups(MTLSize(width: Int(rp.tilesX), height: Int(rp.tilesY), depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                    enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
                 }
             }
-            // threshold at the 90th percentile of this view's error (at least 4/255, so a near-perfect view adds nothing)
-            let total = hist.reduce(0, +)
-            var acc = 0, thr = 255
-            for b in stride(from: 255, through: 0, by: -1) { acc += hist[b]; if acc >= total / 10 { thr = b; break } }
-            thr = max(thr, 4)
-            let hot = ctx.buffer(hw, label: "hot")
-            let hp = hot.contents().bindMemory(to: UInt8.self, capacity: hw)
-            for p in 0..<hw { hp[p] = err[p] >= thr ? 1 : 0 }
-            // The tile lists of renderUnlocked are still in place: count contributions over the hot pixels.
-            var rp = rasterParams(for: v, bg: .zero)
-            let cb = ctx.queue.makeCommandBuffer()!, enc = cb.makeComputeCommandEncoder()!
-            enc.setComputePipelineState(ctx.pipeline("rasterize_errcount"))
-            enc.setBuffer(ranges, offset: 0, index: 0); enc.setBuffer(tileVals!, offset: 0, index: 1)
-            enc.setBuffer(p2d, offset: 0, index: 2); enc.setBuffer(conicO, offset: 0, index: 3)
-            enc.setBytes(&rp, length: MemoryLayout<RasterParams>.stride, index: 5)
-            enc.setBuffer(counts, offset: 0, index: 9); enc.setBuffer(hot, offset: 0, index: 10)
-            enc.dispatchThreadgroups(MTLSize(width: Int(rp.tilesX), height: Int(rp.tilesY), depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
         }
         let c = counts.contents().bindMemory(to: UInt32.self, capacity: n)
         var mx: UInt32 = 1
@@ -1598,7 +1662,6 @@ final class MetalTrainer: @unchecked Sendable {
                 if config.longAxisSplit { spreadAlongLongAxis(sources: src, copies: dead) }
             }
         }
-        // roadmap Q1: no new splats while too many are nearly transparent
         // grow by 5 % up to the cap
         // 5 % per pass (3DGS-MCMC), or faster when that pace could not reach the budget before
         // densification ends (sparse initialisations).
@@ -1742,49 +1805,53 @@ final class MetalTrainer: @unchecked Sendable {
         var lastReport = start
         var status = TrainerStatus(totalSteps: config.iterations)
         var emaLoss: Float = 0, emaPSNR: Float = 0
+        var lastEvalStep = -1
         while step < config.iterations {
             if isCancelled { throw TrainerError.cancelled }
             while isPaused && !isCancelled { Thread.sleep(forTimeInterval: 0.05) }
-            let (l, p) = try trainStep()
-            if step % 25 == 0 || step == config.iterations { peakAllocatedBytes = max(peakAllocatedBytes, ctx.device.currentAllocatedSize) }
-            emaLoss = step <= 1 ? l : emaLoss * 0.95 + l * 0.05
-            emaPSNR = step <= 1 ? p : emaPSNR * 0.95 + p * 0.05
-            if config.evalInterval > 0 && step % config.evalInterval == 0 && !recoveringFromReset {
-                status.evalPSNR = try evaluate()
-                try guardColourCorrection()
-                status.colourNote = colourNote
-            }
-            if let onPreview, previewEvery > 0, step % previewEvery == 0 { onPreview(makeScene()) }
-            let now = CACurrentMediaTime()
-            if now - lastReport > 0.1 || step == config.iterations {
-                lastReport = now
-                status.step = step
-                status.loss = emaLoss
-                status.psnr = emaPSNR
-                status.numGaussians = n
-                status.elapsed = now - start
-                status.itersPerSecond = Double(step - firstStep) / max(status.elapsed, 1e-6)
-                status.eta = Double(config.iterations - step) / max(status.itersPerSecond, 1e-6)
-                status.shDegree = activeSHDegree
-                status.transientFraction = transientFraction
-                status.normalLoss = normalLoss; status.normalCoverage = normalCoverage
-                status.phase = step < config.densifyStop ? "Optimising & densifying" : "Refining"
-                onStatus(status)
+            try autoreleasepool {
+                let (l, p) = try trainStep()
+                if step == 1 || step % 1000 == 0 { memLog("step \(step)") }
+                if step % 25 == 0 || step == config.iterations { peakAllocatedBytes = max(peakAllocatedBytes, ctx.device.currentAllocatedSize) }
+                emaLoss = step <= 1 ? l : emaLoss * 0.95 + l * 0.05
+                emaPSNR = step <= 1 ? p : emaPSNR * 0.95 + p * 0.05
+                if config.evalInterval > 0 && step % config.evalInterval == 0 && !recoveringFromReset {
+                    status.evalPSNR = try evaluate()
+                    lastEvalStep = step
+                    try guardColourCorrection()
+                    status.colourNote = colourNote
+                }
+                if let onPreview, previewEvery > 0, step % previewEvery == 0 { onPreview(makeScene()) }
+                let now = CACurrentMediaTime()
+                if now - lastReport > 0.1 || step == config.iterations {
+                    lastReport = now
+                    status.step = step
+                    status.loss = emaLoss
+                    status.psnr = emaPSNR
+                    status.numGaussians = n
+                    status.elapsed = now - start
+                    status.itersPerSecond = Double(step - firstStep) / max(status.elapsed, 1e-6)
+                    status.eta = Double(config.iterations - step) / max(status.itersPerSecond, 1e-6)
+                    status.shDegree = activeSHDegree
+                    status.transientFraction = transientFraction
+                    status.normalLoss = normalLoss; status.normalCoverage = normalCoverage
+                    status.phase = step < config.densifyStop ? "Optimising & densifying" : "Refining"
+                    onStatus(status)
+                }
             }
         }
-        if config.evalInterval > 0 { status.evalPSNR = try evaluate(); onStatus(status) }
+        if config.evalInterval > 0 && lastEvalStep != step { status.evalPSNR = try evaluate(); onStatus(status) }
         if ProcessInfo.processInfo.environment["SPLAT_TRAIN_MEMLOG"] != nil {
             let b = perSplatBufferBytes()
             fputs(String(format: "memory: optimizerPrecision %@  peak GPU allocated %.1f MB  splats %d (capacity %d)  per-splat buffers %d B/splat (Adam state %d B/splat)\n",
                          config.optimizerPrecision, Double(peakAllocatedBytes) / 1_048_576, n, capacity, b.total, b.moments), stderr)
         }
-        var result = snapshot()
-        if config.strategy == .mcmc || config.opacityBinaryReg > 0 {
-            // Drop gaussians that ended up dead.
-            let sky = result.skybox
-            result = result.filtered((0..<result.count).map { result.opacity($0) > config.pruneOpacity })
-            result.skybox = sky
-        }
+        imageStore.clearAll()
+        renderOut = nil
+        memLog("training done")
+        let dropDead = config.strategy == .mcmc || config.opacityBinaryReg > 0
+        let result = snapshot(minOpacity: dropDead ? config.pruneOpacity : nil)
+        memLog("snapshot")
         return result
     }
 }

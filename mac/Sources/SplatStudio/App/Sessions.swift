@@ -303,6 +303,7 @@ final class TrainingSession {
                     Task { @MainActor in self?.present(scene, light: true) }
                 }))
                 saver.cancel(); _ = await saver.value
+                t.releaseBuffers()
                 try PLYCodec.writeGaussians(result, to: output, up: dataset.upVectorSIMD)
                 let scene = SplatScene(cloud: result)
                 await MainActor.run { self?.finish(result: result, scene: scene, output: output) }

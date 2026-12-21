@@ -193,9 +193,12 @@ enum CLI {
                         fflush(stdout)
                     }
                 }
+                t.releaseBuffers()
+                t.memLog("run returned")
                 let g = dataset.cropped(trained)
                 if g.count < trained.count { print("  \(trained.count - g.count) splats outside the crop box dropped") }
                 try SplatFileFormat(rawValue: out.pathExtension.lowercased())?.save(g, to: out, shDegree: nil) ?? PLYCodec.writeGaussians(g, to: out)
+                t.memLog("saved")
                 print("Wrote \(out.path) (\(g.count) splats)")
                 exit(0)
             } catch { fputs("error: \(error.localizedDescription)\n", stderr); exit(1) }
