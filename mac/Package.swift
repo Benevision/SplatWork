@@ -13,7 +13,7 @@ let package = Package(
             path: "Sources/SplatStudio",
             swiftSettings: [
                 .swiftLanguageMode(.v5),
-                .unsafeFlags(["-Ounchecked", "-wmo"], .when(configuration: .release)),
+                .unsafeFlags(["-O", "-wmo"], .when(configuration: .release)),
             ],
             linkerSettings: [
                 .linkedFramework("Metal"),

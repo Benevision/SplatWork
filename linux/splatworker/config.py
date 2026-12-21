@@ -233,9 +233,11 @@ class Region:
     """Axis-aligned training block (PROTOCOL.md §7).
 
     ``margin`` is a fraction of the box size: each side of the box is pushed
-    out by ``margin * (max - min)`` along its axis. Gaussians are kept and
-    densified only inside the expanded box; the Mac later crops to the
-    un-expanded box when merging blocks.
+    out by ``margin * (max - min)`` along its axis. The expanded box seeds the
+    initial points and selects the cameras that see into the block; splats are
+    not confined or pruned outside it during training (they still represent
+    surrounding scenery those cameras see), and BlockMerger crops each block
+    to its owned box when merging.
     """
 
     min: tuple

@@ -165,7 +165,11 @@ enum CLI {
                     for (k, v) in over { base[k] = v }
                     cfg = try JSONDecoder().decode(TrainingConfig.self, from: JSONSerialization.data(withJSONObject: base))
                 }
-                if let it = value("--iterations").flatMap(Int.init) { cfg.iterations = it; cfg.densifyStop = min(cfg.densifyStop, Int(Double(it) * 0.8)) }
+                if let it = value("--iterations").flatMap(Int.init) {
+                    let ratio = cfg.iterations > 0 ? Double(cfg.densifyStop) / Double(cfg.iterations) : 0.5
+                    cfg.iterations = it
+                    cfg.densifyStop = min(it, max(0, Int((Double(it) * ratio).rounded())))
+                }
                 if !dataset.hasDepth { cfg.depthWeight = 0 }
                 // home video datasets get the tape settings (as in the app) unless --config / --no-home-video-preset
                 if HomeVideoIngest.isHomeVideoDataset(dataset.root), value("--config") == nil, !a.contains("--no-home-video-preset") {

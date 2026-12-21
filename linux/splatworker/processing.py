@@ -277,7 +277,8 @@ def run_processing(upload_root: Path, request: Dict[str, Any], job_dir: Path,
     # request (protocol: outputDatasetId).
     n = link_tree(out_dir, job_dir / "output", [workdir, Path(upload_root)])
     log(f"output kept ({n} files)")
-    stats = result.get("stats") if isinstance(result, dict) else None
+    # splatprep.runner.run_request returns the stats dict directly (not wrapped under "stats").
+    stats = result.get("stats", result) if isinstance(result, dict) else None
     return {"files": n, "stats": stats}
 
 

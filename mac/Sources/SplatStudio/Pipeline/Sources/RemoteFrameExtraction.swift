@@ -39,14 +39,22 @@ enum RemoteFrameExtraction {
         let inner = [unpack.appendingPathComponent(req.outputDir), unpack]
             .first { fm.fileExists(atPath: $0.appendingPathComponent(FrameSet.fileName).path) }
         guard let inner else { throw PipelineError.processFailed("the worker returned no \(FrameSet.fileName)") }
+        func rejectSymlink(_ u: URL) throws {
+            if (try? u.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                throw PipelineError.invalidData("refusing symlink in worker output: \(u.lastPathComponent)")
+            }
+        }
         for sub in ["images", "masks"] {
             let src = inner.appendingPathComponent(sub), dst = dir.appendingPathComponent(sub)
             guard fm.fileExists(atPath: src.path) else { continue }
+            try rejectSymlink(src)
             if fm.fileExists(atPath: dst.path) {
+                try rejectSymlink(dst)
                 for f in try fm.contentsOfDirectory(atPath: src.path) {
-                    let d = dst.appendingPathComponent(f)
+                    let s = src.appendingPathComponent(f), d = dst.appendingPathComponent(f)
+                    try rejectSymlink(s)
                     try? fm.removeItem(at: d)
-                    try fm.moveItem(at: src.appendingPathComponent(f), to: d)
+                    try fm.moveItem(at: s, to: d)
                 }
             } else {
                 try fm.moveItem(at: src, to: dst)
@@ -57,6 +65,7 @@ enum RemoteFrameExtraction {
         for name in [HomeVideoAnalysis.fileName, "vhs-thumbs"] {
             let src = inner.appendingPathComponent(name), dst = dir.appendingPathComponent(name)
             guard fm.fileExists(atPath: src.path) else { continue }
+            try rejectSymlink(src)
             try? fm.removeItem(at: dst)
             try fm.moveItem(at: src, to: dst)
         }

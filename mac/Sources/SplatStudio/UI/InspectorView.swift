@@ -571,8 +571,15 @@ struct AdvancedTrainingSettings: View {
     @Bindable var session: TrainingSession
     var body: some View {
         // Only a real change counts as customising (fields write back unchanged values when they appear).
-        let c = Binding(get: { session.config }, set: { v in
+        let c = Binding(get: { session.config }, set: { newVal in
+            var v = newVal
             guard v != session.config else { return }
+            // ROADMAP Q3: keep densifyStop proportional when the user edits total iterations.
+            if v.iterations != session.config.iterations && v.densifyStop == session.config.densifyStop {
+                let ratio = session.config.iterations > 0 ? Double(session.config.densifyStop) / Double(session.config.iterations) : 0.5
+                let scaled = Int((Double(v.iterations) * ratio / 100.0).rounded()) * 100
+                v.densifyStop = min(v.iterations, max(0, scaled))
+            }
             session.config = v; session.customised = true
         })
         Group {

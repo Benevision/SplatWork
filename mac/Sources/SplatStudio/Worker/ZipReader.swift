@@ -118,6 +118,8 @@ enum ZipReader {
         guard total <= maxBytes else { throw ZipError.tooLarge("\(total / 1_048_576) MB uncompressed, \(maxBytes / 1_048_576) MB free") }
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let rootReal = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = rootReal.hasSuffix("/") ? rootReal : rootReal + "/"
         let fh = try FileHandle(forReadingFrom: zip)
         defer { try? fh.close() }
         let zipSize = try fh.seekToEnd()
@@ -128,7 +130,12 @@ enum ZipReader {
             let rel = try safeRelativePath(entry.path)
             if rel.isEmpty { continue }
             let dst = directory.appendingPathComponent(rel)
-            if entry.isDirectory { try fm.createDirectory(at: dst, withIntermediateDirectories: true); continue }
+            if entry.isDirectory {
+                try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+                let realDir = dst.resolvingSymlinksInPath().standardizedFileURL.path
+                guard realDir == rootReal || realDir.hasPrefix(rootPrefix) else { throw ZipError.unsafePath(entry.path) }
+                continue
+            }
             guard entry.flags & 1 == 0 else { throw ZipError.unsupported("encrypted entry \(entry.path)") }
             guard entry.method == 0 || entry.method == 8 else { throw ZipError.unsupported("compression method \(entry.method) (\(entry.path))") }
             // local header: the name / extra lengths there may differ from the central directory's
@@ -138,7 +145,13 @@ enum ZipReader {
             let dataStart = entry.localHeaderOffset + 30 + UInt64(lh.readLE16(26)) + UInt64(lh.readLE16(28))
             guard dataStart + entry.compressedSize <= zipSize else { throw ZipError.corrupt("\(entry.path) runs past the end") }
             try fh.seek(toOffset: dataStart)
-            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let parent = dst.deletingLastPathComponent()
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            let realParent = parent.resolvingSymlinksInPath().standardizedFileURL.path
+            guard realParent == rootReal || realParent.hasPrefix(rootPrefix) else { throw ZipError.unsafePath(entry.path) }
+            if let vals = try? dst.resourceValues(forKeys: [.isSymbolicLinkKey]), vals.isSymbolicLink == true {
+                throw ZipError.unsafePath(entry.path)
+            }
             _ = fm.createFile(atPath: dst.path, contents: nil)
             let out = try FileHandle(forWritingTo: dst)
             var crc = ZipCRC32()

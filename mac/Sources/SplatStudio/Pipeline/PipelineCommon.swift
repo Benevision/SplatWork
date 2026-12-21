@@ -606,14 +606,11 @@ enum ZipUtil {
         try await Task.detached { try ZipWriter.zipDirectory(directory, to: zip, keepParent: false) }.value
         #endif
     }
-    /// `ditto -x -k <zip> <dir>`
+    /// Extracts `zip` into `directory` via `ZipReader`, which rejects `..` / absolute paths and skips symlinks
+    /// (security finding F1: `ditto -x -k` restores symlinks from untrusted worker archives).
     static func unzip(_ zip: URL, to directory: URL) async throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        #if os(macOS)
-        try await ProcessUtil.run("/usr/bin/ditto", ["-x", "-k", zip.path, directory.path])
-        #else
         try await Task.detached { _ = try ZipReader.extract(zip, to: directory, maxBytes: UInt64.max) }.value
-        #endif
     }
 }
 
