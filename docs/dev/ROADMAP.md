@@ -210,8 +210,12 @@ than 0.3 dB, and drone held-out PSNR (16–18 dB throughout the history) is abov
       CPU today). gsplat: stop running `torch.unique` over all splats each refine.
 - [ ] **Schedules:** DashGaussian-style resolution and splat-count scheduling (about 45 % less time reported; it is
       only a scheduler). Then visible-only (sparse) Adam and FastGS-style loss-gated densification.
-- [ ] **Data:** stream or cache photos compressed on the Mac instead of holding all of them decoded (about 19 GB
-      for 1,250 photos at 2400 px).
+- [x] **Data:** stream or cache photos compressed on the Mac instead of holding all of them decoded (about 19 GB
+      for 1,250 photos at 2400 px). *Done 2026-12-21: `ViewImageStore` bounded LRU (`256 MB` Mac / `64 MB` iOS) with
+      reusable `MTLBuffer` pool + background prefetch, per-step/eval `autoreleasepool`, reused `renderOut`, filtered
+      `snapshot()`, and 4 MB streaming PLY export. 445-photo room capture (2,000 steps, 1600 px): images-loaded
+      `3,431 → 91 MB`, peak footprint `8,384 → 2,054 MB` (flat, no save spike), same `1m 32s` wall time, held-out
+      `18.90 → 19.01 dB`.*
 - [ ] **Solve:** global mapper first, incremental only when registration is poor (today `auto` runs both up to
       1,000 images); batch LightGlue pairs; keep descriptors on disk (the 9,824-view set needs about 40 GB in
       RAM); essential-matrix verification when intrinsics are known; a learned global descriptor for pair
@@ -303,7 +307,7 @@ Update this table whenever an issue is touched. "Fixes so far" is there so the n
 | Q13 | Saved PLYs drawn without anti-aliasing | All three trainers train anti-aliased by default; the Mac PLY writer and reader and the Linux trainers' PLY output dropped the flag, so a reopened `.ply` (and every `.ply` scored by `tools/eval/novel_views.py`, which does not pass `--aa`) was drawn without opacity compensation: drone 22.47 → 20.64 dB, room 22.18 → 21.98 dB. Found by the parallel Codex audit ([AUDIT_2026-12-17.md](AUDIT_2026-12-17.md)) | 1 (2026-12-17): every PLY writer records `comment splatstudio_antialiased 1`, the Mac reads it | **Fixed.** Absolute numbers in Q11_OFF_ANGLE.md are understated by 0.2–1.8 dB; re-score the reference runs with `--aa` |
 | Q14 | Stereo captures: wrong lens offset, size and focal lengths | Three faults in one solve: Apple's `extrinsicMatrix` was read the wrong way round (ultra-wide on the wrong side of the wide), the factory lens values were saved but never sent to the solver, and COLMAP's rig mapper returns an arbitrary size although it knows the metres between the lenses. Bedroom against its LiDAR scan: 5.4 times too large, only 52 of 92 checked photos within 10 cm | 1 (2026-12-18): offset turned round, factory values sent (`K`), size measured from the lens pairs (`tools/splatprep/rig_scale.py`) | **Fixed on the Mac** (notes below): 94 of 94 photos within 3 cm, 3 % too large. Re-prepare older stereo projects. Not measured: a trained splat, and stereo video on SplatWork for Linux, which now takes the size step too |
 | Q10 | Capture blur | Earlier limits were undone by ARKit | 5; confirmed at 1/250 s on a phone 2026-11-16 | Solved for LiDAR mode; Stereo mode has no motion gate |
-| R1 | Memory exhaustion | 5 incidents incl. two kernel panics | 5 local guards | Open: one budget (milestone 4) |
+| R1 | Memory exhaustion | 5 incidents incl. two kernel panics; 30k-step Mac runs spiked to 29–34 GB (swap/disk full) | 5 local guards; 2026-12-21: Mac streaming `ViewImageStore` + per-step/eval `autoreleasepool` + reused `renderOut` + streaming PLY export (`8,384 → 2,054 MB` on 445-photo room, flat) | Improved on Mac; unified cross-stage budget still open (milestone 4) |
 | R2 | GPU slots, queueing, migration | 7 releases in 3 days; a job queued for ever beside an idle GPU (fixed 1.7.15) | 1.7.3 – 1.7.15 | Works on the RTX 4080 + 610M (migration confirmed 2026-11-17); needs the soak test |
 | R3 | Uploads | 400 above 16 batches; single 20 GB POST on the worker | resumable batches, compose fix | Open: one transfer path |
 | R6 | A full disk ends the app or leaves files behind | Mac, 2026-12-20: 6.6 GB into an iPhone capture the disk filled; `FileHandle.write(_:)` raises an Objective-C exception Swift can't catch, so SplatWork quit and left the file | Capture receiver: space checked first (`507`), `write(contentsOf:)`, leftovers removed; same call replaced in the prepare log and mask editor. Checked on a 200 MB disk: five cases, no crash, nothing left behind | Solved for receiving on the Mac. Open: no space check before preparing or training; SplatWork for Linux reports a full disk but doesn't check first |
@@ -450,6 +454,24 @@ about 4 dB against ordinary held-out views, so on this scene the strategy is not
 each. The test is mild: the held-out low cameras are a median 6 cm, at most 23 cm, from a training camera. Training
 times (48 and 30 min) are not comparable: the Mac went from battery to mains power between or during the runs. The
 decision to keep MCMC stands.
+
+**Q1 visible-only MCMC regularisation, 2026-12-21 (Metal, gsplat and Vulkan trainers):** applying MCMC `opacityReg`
+and `scaleReg` to every Gaussian on every step decayed unseen splats on >90 % of steps on large captures (~74 % dead
+by step 30,000 on the ambulance capture). Limiting both regularisers to splats visible in the current camera
+(`tilesTouched > 0` on Metal and Vulkan, `info["radii"] > 0` on gsplat, keeping the `1/N` and `1/(3N)` scaling) was
+measured on Metal:
+
+- **Ambulance capture (30,000 steps, 1.5 M cap, 86 held-out views):** `20.97 → 21.82 dB` (`+0.85 dB`), surviving splats
+  `387,906 → 873,998` (`2.25×`), faint share before step 14,000 `<2 %` vs. `53 %`. Late relocation (`20.49 dB`) and
+  linear opacity-reg decay (`21.00 dB`) did not beat baseline and were removed.
+- **Room capture `2026-11-17 17.22.00` (2,000 steps, 600 k cap, 1600 px, 56 held-out views, with the memory overhaul):**
+  held-out PSNR `18.90 → 19.10 dB` (`+0.20 dB`, ahead at all four eval points: `18.35 / 18.61 / 18.91 / 19.10` vs.
+  `18.13 / 18.23 / 18.58 / 18.90`), depth-normal loss `0.226 → 0.196`, surviving splats `488,972 → 589,236`
+  (`81.5 % → 98.2 %` alive), peak footprint `8,384 → 2,230 MB`.
+
+Ported to gsplat (`linux/splatworker/trainer.py`) and Vulkan (`linux/vktrain/shaders/reg_grad.comp`, `gpu_splat.cpp`,
+`trainer.cpp`, `selftest.cpp` with a new `visOnly` kernel check); confirming gsplat / Vulkan runs on the RTX 4080
+(including testing whether this also fixes the >1 M MCMC collapse) are next.
 
 **Q6 pose refinement, 2026-12-18 (Mac, COLMAP 4.2.1 matches and triangulation).** Same solver database for old and new,
 15 % of the point tracks withheld from both, three runs each with a different further 10 % removed. "Error" is the

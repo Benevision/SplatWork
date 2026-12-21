@@ -6,6 +6,23 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **Mac / iPhone trainer memory overhaul (flat ~2 GB footprint instead of growing to 29–34 GB).** Photos now stream
+  from disk through a bounded LRU cache (`256 MB` Mac / `64 MB` iPhone) with a reusable `MTLBuffer` pool and background
+  prefetch instead of holding every decoded photo and progressive pyramid level in unified memory; per-step and per-eval
+  autorelease pools and a reused render output buffer stop command/evaluation buffers from accumulating across training;
+  dead-splat filtering happens inside `snapshot()`, training buffers are released before saving, and PLY export streams
+  in 4 MB chunks. Measured on a 445-photo room capture (2,000 steps, 1600 px, 600 k budget, progressive resolution on):
+  images-loaded footprint `3,431 → 91 MB`, peak footprint `8,384 → 2,054 MB` (flat from step 1,000 through save, `0 MB`
+  save spike), identical wall-clock time (`1m 32s`), held-out PSNR `18.90 → 19.01 dB` (verified lossless on `--eval`
+  reopen).
+- **MCMC opacity and scale regularisers apply only to splats visible in the current camera** (Metal, gsplat and Vulkan
+  trainers; ROADMAP Q1). Applying them globally decayed unseen splats on >90 % of steps on large captures. Measured on
+  Metal: on the 445-photo room capture (2,000 steps, 600 k cap), surviving splats jumped `485,155 → 589,236` (`80.9 % →
+  98.2 %` alive), held-out PSNR improved at every checkpoint (`18.90 → 19.10 dB` at step 2,000), and depth-normal error
+  dropped `0.226 → 0.196`; on the 30,000-step ambulance capture (86 held-out views), held-out PSNR rose `+0.85 dB`
+  (`20.97 → 21.82 dB`) with `2.25×` more surviving splats (`387,906 → 873,998`). gsplat and Vulkan runs on the PC are
+  still to be confirmed on hardware.
+
 - **SplatWork Capture: add to a finished capture, crop it, and see what you have.** Built and tested on recorded captures;
   not yet tried on a phone.
   - **Add to this capture** (after a capture or in the Library): continue the LiDAR scan, or take high-resolution

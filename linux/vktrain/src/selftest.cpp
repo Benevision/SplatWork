@@ -693,11 +693,13 @@ void testTrainingKernels(Context& ctx, GpuSplat& gs) {
     // ---- regularisers: the GPU gradients against finite differences of the summed penalty
     {
         const double wo = 0.01 / n, ws = 0.01 / (3.0 * n), wf = 0.2 / n, wa = 0.1 / n, maxRatio = 10;
-        struct { float wOp, wScale, wFlat, wAniso, maxRatio; uint32_t n; } pc{float(wo), float(ws), float(wf), float(wa), float(maxRatio), n};
+        std::vector<uint32_t> vis(size_t(n), 1u);
+        ctx.upload(gs.tilesTouched, vis.data(), vis.size() * sizeof(uint32_t));
+        struct { float wOp, wScale, wFlat, wAniso, maxRatio; uint32_t n, visOnly; } pc{float(wo), float(ws), float(wf), float(wa), float(maxRatio), uint32_t(n), 0u};
         ctx.begin();
         ctx.fill(gs.grads[1], 0);
         ctx.fill(gs.grads[3], 0);
-        ctx.dispatch("reg_grad", {&gs.params[1], &gs.params[3], &gs.grads[1], &gs.grads[3]}, &pc, sizeof pc, (n + 255) / 256);
+        ctx.dispatch("reg_grad", {&gs.params[1], &gs.params[3], &gs.grads[1], &gs.grads[3], &gs.tilesTouched}, &pc, sizeof pc, (n + 255) / 256);
         ctx.submitWait();
         auto gS = gs.read<float>(gs.grads[1], size_t(n) * 3), gO = gs.read<float>(gs.grads[3], size_t(n));
         ref::ParamsD D = ref::toDouble(P);
@@ -722,6 +724,28 @@ void testTrainingKernels(Context& ctx, GpuSplat& gs) {
             }
         }
         addRow("regularisers (reg_grad)", "d/dlog-scale, d/dopacity", "300 splats", relErr(ga, fd), 1e-3);
+
+        // visible-only MCMC mask: unseen splats (tilesTouched == 0) must get zero opacity/scale regulariser gradient
+        for (int i = 0; i < n; i++) vis[size_t(i)] = (i % 2 == 0) ? 1u : 0u;
+        ctx.upload(gs.tilesTouched, vis.data(), vis.size() * sizeof(uint32_t));
+        pc.wFlat = 0; pc.wAniso = 0; pc.visOnly = 1u;
+        ctx.begin();
+        ctx.fill(gs.grads[1], 0);
+        ctx.fill(gs.grads[3], 0);
+        ctx.dispatch("reg_grad", {&gs.params[1], &gs.params[3], &gs.grads[1], &gs.grads[3], &gs.tilesTouched}, &pc, sizeof pc, (n + 255) / 256);
+        ctx.submitWait();
+        auto gSv = gs.read<float>(gs.grads[1], size_t(n) * 3), gOv = gs.read<float>(gs.grads[3], size_t(n));
+        double maxErr = 0;
+        for (int i = 0; i < n; i++) {
+            double o = 1.0 / (1.0 + std::exp(-double(P.opLogit[size_t(i)])));
+            double expO = vis[size_t(i)] ? wo * o * (1.0 - o) : 0.0;
+            maxErr = std::max(maxErr, std::abs(double(gOv[size_t(i)]) - expO));
+            for (int k = 0; k < 3; k++) {
+                double expS = vis[size_t(i)] ? ws * std::exp(double(P.logScale[size_t(i) * 3 + size_t(k)])) : 0.0;
+                maxErr = std::max(maxErr, std::abs(double(gSv[size_t(i) * 3 + size_t(k)]) - expS));
+            }
+        }
+        addRow("regularisers (visOnly)", "d/dlog-scale, d/dopacity", "half unseen", maxErr, 1e-6);
     }
     // ---- MCMC noise: the kernel against the host implementation (the same counter-based normals)
     {

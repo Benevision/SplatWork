@@ -515,8 +515,9 @@ void GpuSplat::backwardStep(const std::array<AdamGroup, 5>& groups, const StepEx
     dispatch1D("preprocess_bwd", {&frame, &params[0], &params[1], &params[2], &params[3], &params[4], &acc, &tilesTouched,
                                   &grads[0], &grads[1], &grads[2], &grads[3], &grads[4], &poseAcc}, &stripes, 4, ceilDiv(un, 256));
     if (ex.wOp != 0 || ex.wScale != 0 || ex.wFlat != 0 || ex.wAniso != 0) {
-        struct { float wOp, wScale, wFlat, wAniso, maxRatio; uint32_t n; } pc{ex.wOp, ex.wScale, ex.wFlat, ex.wAniso, ex.maxRatio, un};
-        dispatch1D("reg_grad", {&params[1], &params[3], &grads[1], &grads[3]}, &pc, sizeof(pc), ceilDiv(un, 256));
+        struct { float wOp, wScale, wFlat, wAniso, maxRatio; uint32_t n, visOnly; } pc{
+            ex.wOp, ex.wScale, ex.wFlat, ex.wAniso, ex.maxRatio, un, ex.regVisibleOnly ? 1u : 0u};
+        dispatch1D("reg_grad", {&params[1], &params[3], &grads[1], &grads[3], &tilesTouched}, &pc, sizeof(pc), ceilDiv(un, 256));
     }
     if (ex.grad2d && ex.count) {
         struct { float hw, hh; uint32_t absGrad, n; } pc{0.5f * float(width), 0.5f * float(height), ex.absGrad ? 1u : 0u, un};

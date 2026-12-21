@@ -1083,6 +1083,7 @@ int runTraining(const TrainOptions& opt, const TrainConfig& cfg, Control& ctl, E
             double invN = 1.0 / double(gs.n);
             ex.wOp = float(opacityReg * invN);
             ex.wScale = float(scaleReg * invN / 3.0);
+            ex.regVisibleOnly = mcmc;
             ex.wFlat = float(cfg.flatnessReg * invN);
             ex.wAniso = float(cfg.anisotropyReg * invN);
             ex.maxRatio = float(cfg.anisotropyMaxRatio);

@@ -1394,10 +1394,19 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
                 nl = normal_consistency_loss(torch, ed, alphas[0, ..., 0], depth_gt, K, sw, ew)
                 if nl is not None:
                     loss = loss + cfg.normalWeight * nl
+        # MCMC opacity and scale regularisers apply only to splats visible in the current camera (ROADMAP Q1):
+        # applying them globally decays unseen splats on >90 % of steps on large captures (~74 % dead; limiting
+        # to visible splats gave +0.85 dB held-out and 2.25× surviving splats on Metal).
+        vis = None
+        if cfg.strategy == "mcmc" and isinstance(info, dict) and "radii" in info:
+            r = info["radii"]
+            vis = (r.amax(dim=-1) if r.dim() == 3 else r)[0] > 0
         if opacity_reg > 0:
-            loss = loss + opacity_reg * torch.sigmoid(params["opacities"]).mean()
+            op_s = torch.sigmoid(params["opacities"])
+            loss = loss + opacity_reg * (op_s[vis].sum() / max(op_s.numel(), 1) if vis is not None else op_s.mean())
         if scale_reg > 0:
-            loss = loss + scale_reg * torch.exp(params["scales"]).mean()
+            sc_s = torch.exp(params["scales"])
+            loss = loss + scale_reg * (sc_s[vis].sum() / max(sc_s.numel(), 1) if vis is not None else sc_s.mean())
         if cfg.flatnessReg > 0:
             # flat discs: the smallest axis's share of the splat's size (s_min² / Σ s²), as on the Mac
             e2 = torch.exp(2.0 * params["scales"])

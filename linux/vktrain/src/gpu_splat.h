@@ -71,6 +71,7 @@ public:
     double forwardLoss(double* l1 = nullptr, double* ssim = nullptr, double* sqErr = nullptr);
     struct StepExtras {
         float wOp = 0, wScale = 0, wFlat = 0, wAniso = 0, maxRatio = 10;   // reg_grad.comp weights
+        bool regVisibleOnly = false;   // apply wOp and wScale only to splats with tilesTouched > 0 (MCMC)
         Buffer* grad2d = nullptr;  // grad_stats.comp target (adaptive strategy), or null
         Buffer* count = nullptr;
         bool absGrad = false;
