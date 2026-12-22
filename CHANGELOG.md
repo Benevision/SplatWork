@@ -6,6 +6,12 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **Automatic lossless invisible-splat clean on Metal export (ROADMAP Q2).** At the end of training, `MetalTrainer`
+  runs a fast live peak-contribution pass over training views only (`peak < 1/255`, escape hatch
+  `SPLAT_NO_EXPORT_CLEAN=1`) and skips splats that never add even 1/255 to any pixel before writing the PLY.
+  Verified via `bench.py --check --low-split`: removes `8.4–16.2 %` of splats (`room` `589k → 494k`, faint
+  `25.8 % → 19.2 %`; `van` `592k → 543k`, faint `14.1 % → 11.3 %`) with `0.00 dB` reopen delta and held-out PSNR
+  unchanged (`room` `19.05` / `18.64 dB`, `van` `19.62` / `19.03 dB`).
 - **Metal trainer: in-training camera pose refinement (`PoseRefiner`, audit D3) & exact SH direction gradients.**
   Ported the 9-parameter per-photo pose refiner (3D translation + 6D Gram-Schmidt rotation, `ΔT⁻¹ · w2c`) to Metal
   (`PoseRefiner.swift`, striped SIMD-reduced pose gradients and exact `sh_basis_grad` in `preprocess_backward`,

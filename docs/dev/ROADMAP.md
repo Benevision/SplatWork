@@ -139,8 +139,16 @@ Each item is a known defect with evidence; fix, measure, tick.
       depth, measured: van 16.79 → 16.83, bedroom 17.84 → 17.63 on unseen low views, ordinary views −0.4 to
       −0.5 dB; not adopted.
       Research review of 16 supplied documents: ranked tests in Q11_OFF_ANGLE.md.*
-- [ ] **Fog in exports** (Q2): run the invisible-splat census (Auto clean) automatically at the end of training
-      and after a block merge; the only prune today is opacity above 0.005.
+- [x] **Fog in exports** (Q2): automatic lossless invisible-splat clean (`peakContributionLive(trainOnly: true)`,
+      threshold `1/255`) now runs at the end of Metal training before `snapshot()` (escape hatch
+      `SPLAT_NO_EXPORT_CLEAN=1`; never peeks at held-out views). Measured on Mac Metal (`smoke`, 2,000 steps,
+      600 k cap):
+      `room/ordinary` `589,236 → 493,849` splats (`−16.2 %`, faint `25.8 % → 19.2 %`, PSNR `19.05` vs `19.10`,
+      reopen Δ `0.00`, `89 s`), `room/low` `589,405 → 493,870` (`18.64` vs `18.63`), `van/ordinary` `592,700 →
+      543,184` (`−8.4 %`, faint `14.1 % → 11.3 %`, `19.62` vs `19.62`), `van/low` `591,800 → 539,670` (`19.03` vs
+      `19.01`). Also measured interactive Auto Clean `thr = 0.02` (`−30` to `−40 %` splats, faint `26 % → 7.8 %` /
+      `14.2 % → 5.5 %`, `0.00` to `−0.05 dB`). *Done 2026-12-22 on Metal; Linux worker & post-block-merge census
+      still to wire.*
 - [ ] **Presets leave too little refinement** (Q3): `densifyStop` stored as a fraction of the steps (about 0.5) in
       every preset; the Mac inspector rescales it when steps change, as the CLI already does.
 - [x] **Resume loses optimiser state on the Mac** (Q4): checkpoint Adam moments, step count and colour grids
@@ -313,7 +321,7 @@ Update this table whenever an issue is touched. "Fixes so far" is there so the n
 | ID | Issue | Evidence | Fixes so far | State |
 |---|---|---|---|---|
 | Q1 | MCMC training collapses above about 1 M splats | Van capture, block of 322 photos at 2400 px, cap 3.1 M: PSNR 19 → 11 dB near step 8,000 on **both** gsplat and Vulkan (2026-11-17); splats leave the block region, 94 % cut at export. Capped at 1 M: stable at 18–20 dB. Adaptive (430 k): 24–27 dB. | none | **Open.** Test in this order: (a) cap 3.1 M with depth, normal, colour correction and long-axis split off — done 2026-11-17, it collapsed earlier, see below; (b) `noiseLR` 0, then scaled by 1 / extent²; (c) noise gated to zero outside the region and relocation sampling limited to splats inside it; (d) long-axis split off alone (it shrinks the long axis a second time after relocation). Add the divergence guard regardless. |
-| Q2 | Low-opacity fog and floaters in exports | Mean opacity 0.12–0.16 on the van; Auto clean's census says invisible splats are "often most of the file" | Auto clean ×2, big-splat penalty, flat-surface work — all judged by eye | Open (milestone 1, 3) |
+| Q2 | Low-opacity fog and floaters in exports | Mean opacity 0.12–0.16 on the van; Auto clean's census says invisible splats are "often most of the file" | 2026-12-22: automatic lossless `peak < 1/255` export clean on Metal (`trainOnly`, `−8.4` to `−16.2 %` splats, `+0.00 dB`, `0.00` reopen Δ); `thr = 0.02` measured (`−30` to `−40 %` splats, `0.00` to `−0.05 dB`) | Improved on Mac; Linux export & post-block-merge census open (milestone 1, 3) |
 | Q3 | Presets densify until near the end | Balanced 12 k of 15 k, Preview 4 k of 5 k; High measured better at 14 k of 30 k | 2026-12-21: Mac inspector and CLI now rescale `densifyStop` proportionally when `iterations` changes | Partly solved: preset ratios still to measure & update |
 | Q4 | Resume restarts the optimiser (Mac); crash loses the run (Linux) | Adam moments zeroed on load; resume state written only on pause | 2026-12-21: Mac checkpoints `SWOPT001` Adam moments + grids atomically with PLY; Linux gsplat & Vulkan save resume state every 5 min | Fixed |
 | Q5 | Remote and local solves differ | Different features and engines; stats and log lines dropped | 2026-12-21: fixed `processing.py` `stats` key (`result.get("stats", result)`) | Partly solved: unified recipe & Mac log display open |

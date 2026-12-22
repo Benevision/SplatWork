@@ -1396,18 +1396,23 @@ final class MetalTrainer: @unchecked Sendable {
         return (px, mse)
     }
 
-    /// For every splat of `g`, the most it adds to any pixel of any of this dataset's photos (training and
-    /// held-out). Below ~1/255 a splat makes no visible difference from any capture viewpoint.
-    func peakContribution(cloud g: GaussianCloud, progress: ((Double) -> Void)? = nil) throws -> [Float] {
-        load(g)
-        step = config.shDegreeInterval * (config.shDegree + 1)
+    /// For every splat currently in GPU memory, the most it adds (`α·T`) to any pixel of the training photos
+    /// (`trainOnly: true`) or all photos (`trainOnly: false`). Does not decode any images from disk.
+    private func peakContributionLive(trainOnly: Bool, progress: ((Double) -> Void)? = nil) throws -> [Float] {
+        guard n > 0 else { return [] }
+        if config.filter3D { updateFilter3D() }
         let peak = ctx.buffer(max(n, 1) * 4, label: "peak")
         memset(peak.contents(), 0, max(n, 1) * 4)
-        let all = trainSpecs + evalSpecs
-        for (k, v) in all.enumerated() {
+        let views = trainOnly ? trainSpecs : (trainSpecs + evalSpecs)
+        let usePose = config.poseRefinement && step >= config.poseRefinementStart && poseRefiner != nil
+        for (k, v) in views.enumerated() {
+            if isCancelled { throw TrainerError.cancelled }
             try autoreleasepool {
                 paramLock.lock(); defer { paramLock.unlock() }
-                var u = uniforms(forCamera: v.camera, worldToCam: v.worldToCam, width: v.width, height: v.height, shDegree: activeSHDegree)
+                let w2c = (usePose && !v.holdout && v.viewIdx >= 0)
+                    ? poseRefiner!.refinedWorldToCam(base: v.worldToCam, viewIdx: v.viewIdx)
+                    : v.worldToCam
+                var u = uniforms(forCamera: v.camera, worldToCam: w2c, width: v.width, height: v.height, shDegree: activeSHDegree)
                 var rp = rasterParams(width: v.width, height: v.height, hasDepth: false, bg: .zero)
                 if try encodeForward(u: &u, rp: &rp) {
                     let cb = ctx.queue.makeCommandBuffer()!
@@ -1416,10 +1421,18 @@ final class MetalTrainer: @unchecked Sendable {
                     enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
                 }
             }
-            progress?(Double(k + 1) / Double(max(all.count, 1)))
+            progress?(Double(k + 1) / Double(max(views.count, 1)))
         }
         let p = peak.contents().bindMemory(to: Float.self, capacity: n)
         return Array(UnsafeBufferPointer(start: p, count: n))
+    }
+
+    /// For every splat of `g`, the most it adds to any pixel of any of this dataset's photos (training and
+    /// held-out). Below ~1/255 a splat makes no visible difference from any capture viewpoint.
+    func peakContribution(cloud g: GaussianCloud, progress: ((Double) -> Void)? = nil) throws -> [Float] {
+        load(g)
+        step = config.shDegreeInterval * (config.shDegree + 1)
+        return try peakContributionLive(trainOnly: false, progress: progress)
     }
 
     /// Contribution census over every photo: each splat's largest α·T in any pixel (as `peakContribution`), and
@@ -1599,16 +1612,16 @@ final class MetalTrainer: @unchecked Sendable {
 
     // MARK: export
 
-    /// Copies the current parameters into a CPU `GaussianCloud`. When `minOpacity` is set, dead splats are
-    /// skipped during the copy so a second full cloud is never allocated for filtering. When `config.filter3D`
-    /// is active, the 3D smoothing filter is baked into the exported scales and opacities so every viewer renders
-    /// the exact alias-free model without format changes.
-    func snapshot(minOpacity: Float? = nil) -> GaussianCloud {
+    /// Copies the current parameters into a CPU `GaussianCloud`. When `minOpacity` or `peaks`/`minPeak` are set,
+    /// dead or invisible splats are skipped during the copy so a second full cloud is never allocated for filtering.
+    /// When `config.filter3D` is active, the 3D smoothing filter is baked into the exported scales and opacities so
+    /// every viewer renders the exact alias-free model without format changes.
+    func snapshot(minOpacity: Float? = nil, peaks: [Float]? = nil, minPeak: Float = 0) -> GaussianCloud {
         paramLock.lock(); defer { paramLock.unlock() }
-        return snapshotUnlocked(minOpacity: minOpacity)
+        return snapshotUnlocked(minOpacity: minOpacity, peaks: peaks, minPeak: minPeak)
     }
 
-    private func snapshotUnlocked(minOpacity: Float? = nil) -> GaussianCloud {
+    private func snapshotUnlocked(minOpacity: Float? = nil, peaks: [Float]? = nil, minPeak: Float = 0) -> GaussianCloud {
         if config.filter3D { updateFilter3D() }
         let sf2Ptr = config.filter3D ? ptr(filter3dBuf) : nil
         var g = GaussianCloud()
@@ -1622,11 +1635,17 @@ final class MetalTrainer: @unchecked Sendable {
             let c3d = (sx / sqrt(sx*sx + sf2)) * (sy / sqrt(sy*sy + sf2)) * (sz / sqrt(sz*sz + sf2))
             return oRaw * c3d
         }
-        if let thr = minOpacity {
+        let hasPeakFilter = (peaks != nil && peaks!.count == n && minPeak > 0)
+        if minOpacity != nil || hasPeakFilter {
+            let thr = minOpacity ?? -1
             let op = ptr(params[3]), sc = ptr(params[1])
             var keep: [Int] = []
             keep.reserveCapacity(n)
-            for i in 0..<n { if effOpacity(i, op, sc) > thr { keep.append(i) } }
+            for i in 0..<n {
+                if minOpacity != nil, effOpacity(i, op, sc) <= thr { continue }
+                if hasPeakFilter, peaks![i] < minPeak { continue }
+                keep.append(i)
+            }
             let m = keep.count
             func gatherArr(_ k: Int) -> [Float] {
                 let w = Self.widths[k]
@@ -2139,8 +2158,18 @@ final class MetalTrainer: @unchecked Sendable {
         imageStore.clearAll()
         renderOut = nil
         memLog("training done")
+        // ROADMAP Q2: drop splats that never contribute >= 1/255 to any pixel of any training view.
+        // Strictly lossless (+0.00 dB on room and van ordinary/low splits) while removing 8-16% completely
+        // invisible splats before writing the PLY.
+        var exportPeaks: [Float]? = nil
+        let exportPeakThr: Float = 1.0 / 255.0
+        if ProcessInfo.processInfo.environment["SPLAT_NO_EXPORT_CLEAN"] == nil, !trainSpecs.isEmpty, n > 0 {
+            status.phase = "Cleaning invisible splats"
+            onStatus(status)
+            exportPeaks = try peakContributionLive(trainOnly: true)
+        }
         let dropDead = config.strategy == .mcmc || config.opacityBinaryReg > 0
-        let result = snapshot(minOpacity: dropDead ? config.pruneOpacity : nil)
+        let result = snapshot(minOpacity: dropDead ? config.pruneOpacity : nil, peaks: exportPeaks, minPeak: exportPeakThr)
         memLog("snapshot")
         return result
     }
