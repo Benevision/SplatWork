@@ -1764,7 +1764,7 @@ final class MetalTrainer: @unchecked Sendable {
     }()
 
     /// 3DGS-MCMC relocation: splitting a gaussian into `ratio` copies that render like the original.
-    private static func relocation(opacity o: Float, ratio: Int) -> (newOpacity: Float, scaleCoeff: Float) {
+    static func relocation(opacity o: Float, ratio: Int) -> (newOpacity: Float, scaleCoeff: Float) {
         let r = min(max(ratio, 1), 51)
         let no = min(max(1 - pow(1 - o, 1 / Float(r)), 0.005), 1 - 1e-6)
         var denom: Float = 0

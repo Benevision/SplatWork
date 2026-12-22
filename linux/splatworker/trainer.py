@@ -277,6 +277,82 @@ def normal_consistency_loss(torch, rendered_depth, alpha, sensor_depth, K, senso
     return per[valid].sum() / rendered_depth.numel()
 
 
+def compute_depth_edge_weights(torch, img):
+    """DN-Splatter edge-aware depth weight ``exp(-10 * |∇I|)`` from the RGB photo (H, W, 3)."""
+    luma_w = torch.tensor([0.299, 0.587, 0.114], device=img.device, dtype=img.dtype)
+    g = (img[..., :3] * luma_w).sum(-1)
+    gx = torch.zeros_like(g)
+    gy = torch.zeros_like(g)
+    gx[:, 1:-1] = (g[:, 2:] - g[:, :-2]) * 0.5
+    gy[1:-1, :] = (g[2:, :] - g[:-2, :]) * 0.5
+    return torch.exp(-10.0 * torch.sqrt(gx * gx + gy * gy))
+
+
+def compute_regularization_loss(torch, params, cfg: TrainingConfig, opacity_reg: float, scale_reg: float, info=None):
+    """MCMC visible-only opacity/scale regularisers (ROADMAP Q1), flatness, and needle-anisotropy penalties."""
+    reg = params["opacities"].new_zeros(())
+    vis = None
+    if cfg.strategy == "mcmc" and isinstance(info, dict) and "radii" in info:
+        r = info["radii"]
+        vis = (r.amax(dim=-1) if r.dim() == 3 else r)[0] > 0
+    if opacity_reg > 0:
+        op_s = torch.sigmoid(params["opacities"])
+        reg = reg + opacity_reg * (op_s[vis].sum() / max(op_s.numel(), 1) if vis is not None else op_s.mean())
+    if scale_reg > 0:
+        sc_s = torch.exp(params["scales"])
+        reg = reg + scale_reg * (sc_s[vis].sum() / max(sc_s.numel(), 1) if vis is not None else sc_s.mean())
+    if cfg.flatnessReg > 0:
+        # Flat discs: smallest axis's share of the splat's size (s_min² / Σ s²), as on the Mac.
+        e2 = torch.exp(2.0 * params["scales"])
+        reg = reg + cfg.flatnessReg * (e2.min(dim=1).values / e2.sum(dim=1).clamp_min(1e-30)).mean()
+    if cfg.anisotropyReg > 0:
+        # Needle penalty: longest / MIDDLE axis (flat discs must not be penalised; middle detached).
+        ls = params["scales"]
+        srt = torch.sort(ls, dim=1).values
+        ratio = torch.exp(srt[:, 2] - srt[:, 1].detach())
+        reg = reg + cfg.anisotropyReg * torch.clamp(ratio - cfg.anisotropyMaxRatio, min=0).mean()
+    return reg
+
+
+class DivergenceGuard:
+    """Milestone 0 training collapse detector: stops rather than exporting a collapsed splat."""
+
+    def __init__(self, enabled: bool = True, min_step: int = 2000, check_interval: int = 500,
+                 max_drop_db: float = 4.0, max_strikes: int = 2, max_outside_frac: float = 0.5):
+        self.enabled = enabled
+        self.min_step = min_step
+        self.check_interval = check_interval
+        self.max_drop_db = max_drop_db
+        self.max_strikes = max_strikes
+        self.max_outside_frac = max_outside_frac
+        self.best_psnr: Optional[float] = None
+        self.strikes = 0
+
+    def check(self, cur_step: int, loss_v: float, psnr_v: float, psnr_ema: float,
+              outside_frac_fn: Optional[Callable[[], float]] = None) -> Optional[str]:
+        if not self.enabled:
+            return None
+        if not math.isfinite(loss_v) or not math.isfinite(psnr_v):
+            return (f"Training diverged: non-finite loss at step {cur_step}. "
+                    "Try lowering the splat cap or switching to Adaptive.")
+        if cur_step >= self.min_step and cur_step % self.check_interval == 0:
+            if self.best_psnr is not None and (self.best_psnr - psnr_ema) > self.max_drop_db:
+                self.strikes += 1
+                if self.strikes >= self.max_strikes:
+                    return (f"Training diverged: training PSNR fell {self.best_psnr - psnr_ema:.1f} dB below its best "
+                            f"({self.best_psnr:.1f} -> {psnr_ema:.1f} dB at step {cur_step}). "
+                            "Try lowering the splat cap or switching to Adaptive.")
+            else:
+                self.strikes = 0
+            self.best_psnr = psnr_ema if self.best_psnr is None else max(self.best_psnr, psnr_ema)
+            if outside_frac_fn is not None:
+                outside = float(outside_frac_fn())
+                if outside > self.max_outside_frac:
+                    return (f"Training diverged: {100.0 * outside:.0f}% of splats left the scene bounds by step {cur_step}. "
+                            "Try lowering the splat cap or checking the camera poses.")
+        return None
+
+
 def downscale_view(torch, img, alpha, depth, K, scale: float):
     """Image (H,W,3), alpha (H,W,1)|None, depth (H,W)|None and intrinsics K scaled by ``scale``."""
     import torch.nn.functional as F
@@ -1195,9 +1271,7 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
             "real scenery would be mistaken for them")
     loss_ema = None
     # Divergence guard (ROADMAP milestone 0): stop rather than export a collapsed splat.
-    div_guard_on = not os.environ.get("SPLAT_NO_DIVERGENCE_GUARD")
-    div_best_psnr: Optional[float] = None
-    div_strikes = 0
+    div_guard = DivergenceGuard(enabled=not os.environ.get("SPLAT_NO_DIVERGENCE_GUARD"))
     div_center = torch.tensor(ds.scene_center, dtype=torch.float32, device=dev)
     div_bound_sq = float((10.0 * max(scene_scale, 1e-3)) ** 2)
     preview_step = None
@@ -1380,54 +1454,20 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
             ed = renders[0, ..., 3]
             valid = (depth_gt > 0) & torch.isfinite(depth_gt)
             dw = depth_weight if v.camera.depth else cfg.monoDepthWeight   # predicted maps: their own weight
-            if dw > 0 and valid.any():
+            want_depth = dw > 0 and valid.any()
+            want_normal = cfg.normalWeight > 0 and step >= cfg.normalStart
+            ew = compute_depth_edge_weights(torch, img) if (cfg.depthEdgeAware and (want_depth or want_normal)) else None
+            if want_depth:
                 derr = torch.abs(ed - depth_gt)
-                if cfg.depthEdgeAware:
-                    # DN-Splatter: trust depth less at image edges (exp(-|∇I|) of the photo, as on the Mac)
-                    g = (img[..., :3] * torch.tensor([0.299, 0.587, 0.114], device=dev)).sum(-1)
-                    gx = torch.zeros_like(g); gy = torch.zeros_like(g)
-                    gx[:, 1:-1] = (g[:, 2:] - g[:, :-2]) * 0.5
-                    gy[1:-1, :] = (g[2:, :] - g[:-2, :]) * 0.5
-                    derr = derr * torch.exp(-10.0 * torch.sqrt(gx * gx + gy * gy))
+                if ew is not None:
+                    derr = derr * ew
                 loss = loss + dw * derr[valid].sum() / valid.sum().clamp_min(1)
-            if cfg.normalWeight > 0 and step >= cfg.normalStart:
+            if want_normal:
                 sw = v.camera.depth_width or (priors.maps[v.camera.id].shape[1] if priors is not None and v.camera.id in priors.maps else 0)
-                ew = None
-                if cfg.depthEdgeAware:
-                    g = (img[..., :3] * torch.tensor([0.299, 0.587, 0.114], device=dev)).sum(-1)
-                    gx = torch.zeros_like(g); gy = torch.zeros_like(g)
-                    gx[:, 1:-1] = (g[:, 2:] - g[:, :-2]) * 0.5
-                    gy[1:-1, :] = (g[2:, :] - g[:-2, :]) * 0.5
-                    ew = torch.exp(-10.0 * torch.sqrt(gx * gx + gy * gy))
                 nl = normal_consistency_loss(torch, ed, alphas[0, ..., 0], depth_gt, K, sw, ew)
                 if nl is not None:
                     loss = loss + cfg.normalWeight * nl
-        # MCMC opacity and scale regularisers apply only to splats visible in the current camera (ROADMAP Q1):
-        # applying them globally decays unseen splats on >90 % of steps on large captures (~74 % dead; limiting
-        # to visible splats gave +0.85 dB held-out and 2.25× surviving splats on Metal).
-        vis = None
-        if cfg.strategy == "mcmc" and isinstance(info, dict) and "radii" in info:
-            r = info["radii"]
-            vis = (r.amax(dim=-1) if r.dim() == 3 else r)[0] > 0
-        if opacity_reg > 0:
-            op_s = torch.sigmoid(params["opacities"])
-            loss = loss + opacity_reg * (op_s[vis].sum() / max(op_s.numel(), 1) if vis is not None else op_s.mean())
-        if scale_reg > 0:
-            sc_s = torch.exp(params["scales"])
-            loss = loss + scale_reg * (sc_s[vis].sum() / max(sc_s.numel(), 1) if vis is not None else sc_s.mean())
-        if cfg.flatnessReg > 0:
-            # flat discs: the smallest axis's share of the splat's size (s_min² / Σ s²), as on the Mac
-            e2 = torch.exp(2.0 * params["scales"])
-            loss = loss + cfg.flatnessReg * (e2.min(dim=1).values / e2.sum(dim=1).clamp_min(1e-30)).mean()
-        if cfg.anisotropyReg > 0:
-            # Penalise needle splats (longest / shortest axis above the limit), as on the Mac.
-            # Needle penalty: longest / MIDDLE axis (flat discs — two long axes, one tiny — are the normal
-            # surface shape and must not be penalised; longest / shortest squashed them into faint strokes).
-            # Only the long axis shrinks (middle detached).
-            ls = params["scales"]
-            srt = torch.sort(ls, dim=1).values
-            ratio = torch.exp(srt[:, 2] - srt[:, 1].detach())
-            loss = loss + cfg.anisotropyReg * torch.clamp(ratio - cfg.anisotropyMaxRatio, min=0).mean()
+        loss = loss + compute_regularization_loss(torch, params, cfg, opacity_reg, scale_reg, info=info)
 
         if bilagrid is not None:
             loss = loss + bilagrid.tv_loss(view_idx)
@@ -1501,31 +1541,17 @@ def train(dataset_dir, cfg: TrainingConfig, out_path, device: str = "cuda:0",
                 mse = torch.mean((pred.detach().clamp(0, 1) - gt) ** 2).item()
             p = -10 * math.log10(max(mse, 1e-10))
             psnr_ema = p if psnr_ema is None else 0.9 * psnr_ema + 0.1 * p
-            if div_guard_on and (not math.isfinite(loss_v) or not math.isfinite(p)):
-                raise RuntimeError(
-                    f"Training diverged: non-finite loss at step {cur}. "
-                    "Try lowering the splat cap or switching to Adaptive.")
-            if div_guard_on and cur >= 2000 and cur % 500 == 0:
-                if div_best_psnr is not None and (div_best_psnr - psnr_ema) > 4.0:
-                    div_strikes += 1
-                    if div_strikes >= 2:
-                        raise RuntimeError(
-                            f"Training diverged: training PSNR fell {div_best_psnr - psnr_ema:.1f} dB below its best "
-                            f"({div_best_psnr:.1f} -> {psnr_ema:.1f} dB at step {cur}). "
-                            "Try lowering the splat cap or switching to Adaptive.")
-                else:
-                    div_strikes = 0
-                div_best_psnr = psnr_ema if div_best_psnr is None else max(div_best_psnr, psnr_ema)
+            def _outside_frac() -> float:
                 with torch.no_grad():
                     m_pts = params["means"].data
                     stride = max(1, int(m_pts.shape[0]) // 50000)
                     sub = m_pts[::stride].float()
                     d2 = ((sub - div_center) ** 2).sum(dim=1)
-                    outside = float((~torch.isfinite(d2) | (d2 > div_bound_sq)).float().mean().item())
-                if outside > 0.5:
-                    raise RuntimeError(
-                        f"Training diverged: {100.0 * outside:.0f}% of splats left the scene bounds by step {cur}. "
-                        "Try lowering the splat cap or checking the camera poses.")
+                    return float((~torch.isfinite(d2) | (d2 > div_bound_sq)).float().mean().item())
+
+            div_err = div_guard.check(cur, loss_v, p, psnr_ema, outside_frac_fn=_outside_frac)
+            if div_err is not None:
+                raise RuntimeError(div_err)
 
         if cfg.evalInterval and eval_views and (cur % cfg.evalInterval == 0 or cur == cfg.iterations):
             last_eval_psnr = evaluate(sh_degree)

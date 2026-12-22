@@ -3,7 +3,15 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from splatworker.trainer import _ssim_fn, downscale_view, progressive_scale, ssim_split
+from splatworker.config import TrainingConfig
+from splatworker.trainer import (
+    _ssim_fn,
+    compute_depth_edge_weights,
+    compute_regularization_loss,
+    downscale_view,
+    progressive_scale,
+    ssim_split,
+)
 
 
 def test_progressive_scale_schedule():
@@ -37,3 +45,26 @@ def test_ssim_split_matches_ssim_without_correction_and_ignores_gain_in_structur
     # a darker raw render (exposure fixed by the correction) keeps the structure score high
     dark = raw * 0.6
     assert ssim_split(torch, raw, dark, gt).item() > ssim(dark, gt).item()
+
+
+def test_depth_edge_weights_downweight_edges():
+    img = torch.zeros(16, 16, 3)
+    img[:, 8:, :] = 1.0  # sharp vertical edge between col 7 and col 8
+    w = compute_depth_edge_weights(torch, img)
+    assert w.shape == (16, 16)
+    assert float(w[8, 2]) > 0.99        # flat region -> weight ~ 1
+    assert float(w[8, 8]) < 0.05        # sharp edge -> strongly downweighted
+
+
+def test_regularization_loss_visible_only_mcmc():
+    cfg = TrainingConfig(strategy="mcmc", anisotropyReg=0.0, flatnessReg=0.0)
+    op = torch.zeros(4, requires_grad=True)
+    sc = torch.zeros(4, 3, requires_grad=True)
+    # Only splats 0 and 2 are visible (radii > 0).
+    info = {"radii": torch.tensor([[[5.0, 5.0], [0.0, 0.0], [3.0, 3.0], [0.0, 0.0]]])}
+    loss = compute_regularization_loss(torch, {"opacities": op, "scales": sc}, cfg, 0.01, 0.01, info=info)
+    loss.backward()
+    assert float(op.grad[0]) > 0 and float(op.grad[2]) > 0
+    assert float(op.grad[1]) == 0.0 and float(op.grad[3]) == 0.0
+    assert float(sc.grad[1].abs().sum()) == 0.0 and float(sc.grad[3].abs().sum()) == 0.0
+

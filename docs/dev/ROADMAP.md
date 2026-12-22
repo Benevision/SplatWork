@@ -90,7 +90,17 @@ Do them in order. Each has a "done when" that can be checked.
       `trainer.cpp`): stops with an actionable error instead of exporting a collapsed splat when loss is non-finite,
       when training PSNR falls > 4 dB below its running best for two consecutive 500-step checks (after step 2,000),
       or when > 50 % of sampled splats drift beyond 10 × `sceneExtent`. *Done 2026-12-21.*
-- [ ] Measure or delete the four unmeasured options.
+- [x] Measure or delete the four unmeasured options. *Measured 2026-12-22 on Mac Metal (`smoke`, 2,000 steps, 1600 px,
+      600 k cap, ordinary split):*
+      - `progressiveResolution`: **clear speed win with equal/better quality** — room `19.11 → 19.15 dB` (`+0.04`),
+        `98s → 90s` (`−8 %`); van `19.59 → 19.60 dB` (`+0.01`), AbsRel `0.1010 → 0.0987`, `120s → 105s` (`−12.5 %`).
+        Candidate to enable by default in a dedicated commit after a 15k-step check.
+      - `errorDrivenDensify` (Mac-only): flat (`room −0.02 dB / +4s`, `van +0.02 dB / +0s`); stays off (superseded
+        by Milestone 3 hybrid strategy).
+      - `backgroundShell = 4000`: slightly hurts indoor/close-range captures (`room −0.07 dB / +5s`, `van −0.06 dB`,
+        AbsRel `0.1010 → 0.1100`); stays `0` (opt-in for open aerial/outdoor scenes without skybox).
+      - `decoupledSSIM` (Linux/Vulkan only): active only when per-photo colour correction runs (auto-off on locked
+        exposure); keep off pending drone run on RTX 4080.
 
 Done when: the baseline table exists for both machines and `--check` passes twice in a row.
 
@@ -186,10 +196,13 @@ on every strategy and trainer.
       trainer that can't hold parity is labelled experimental and is never a default.
 - [x] A Mac test target (`swift test` — `SplatStudioTests`) in CI (`mac-dev.yml`): config parity against
       `shared/training_defaults.json`, tolerant decoding, `ZipReader` traversal/symlink security (F1), streaming PLY
-      + `antialiased` round-trip (Q13), `PoseRefiner` math/chain-rule gradients (D3), and `AutoClean` parity with
-      Linux. *Done 2026-12-22; expand to block split/merge and upload batching next.*
-- [ ] Split the 700-line `train()` in `trainer.py` and the scheduler out of `server.py`'s JobManager so loss terms
-      and queue logic can be tested alone.
+      + `antialiased` round-trip (Q13), `PoseRefiner` math/chain-rule gradients (D3), `AutoClean` parity with Linux,
+      `BlockPartitioner` completeness/disjointness/cameras, `BlockMerger` overlap removal, `CropRegion` geometry/rays,
+      `GaussianCloud` invariants, and `MetalTrainer.relocation` MCMC math (`13/13` passing). *Done 2026-12-22.*
+- [x] Split testable loss/guard helpers out of `trainer.py` (`DivergenceGuard`, `compute_depth_edge_weights` removing
+      duplicate edge-weight work, `compute_regularization_loss`) and stateless queue/slot scheduling out of
+      `server.py`'s `JobManager` (`linux/splatworker/scheduler.py`), with standalone unit tests in
+      `linux/tests/test_scheduler_and_guard.py` and `linux/tests/test_train_helpers.py`. *Done 2026-12-22.*
 
 Done when: a training change can't land in one trainer without a failing test in the others.
 

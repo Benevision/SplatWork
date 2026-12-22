@@ -6,6 +6,17 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **Milestone 2 test & modularization pass:**
+  - Expanded Mac `SplatStudioTests` (`13/13` passing in CI) with `BlockAndMathTests.swift` covering
+    `BlockPartitioner` completeness/disjointness/camera assignment, `BlockMerger` overlap removal, `CropRegion`
+    geometry & ray intersection, `GaussianCloud` invariants, and `MetalTrainer.relocation` 3DGS-MCMC math.
+  - Extracted stateless queue/slot scheduling from `JobManager` into `linux/splatworker/scheduler.py` and extracted
+    `DivergenceGuard`, `compute_depth_edge_weights` (eliminating duplicate edge-weight compute when both depth and
+    normal losses run), and `compute_regularization_loss` in `linux/splatworker/trainer.py`, with standalone unit
+    tests in `linux/tests/test_scheduler_and_guard.py` and `linux/tests/test_train_helpers.py`.
+- **Milestone 0 option benchmarks recorded in `ROADMAP.md`:** measured `progressiveResolution` (`+0.01` to `+0.04 dB`,
+  `8–12.5 %` faster on room/van), `errorDrivenDensify` (`±0.02 dB`, flat), and `backgroundShell=4000` (`−0.06` to
+  `−0.07 dB` on indoor/close-range captures); all keep their current defaults pending any dedicated change.
 - **Automatic lossless invisible-splat clean on Metal export (ROADMAP Q2).** At the end of training, `MetalTrainer`
   runs a fast live peak-contribution pass over training views only (`peak < 1/255`, escape hatch
   `SPLAT_NO_EXPORT_CLEAN=1`) and skips splats that never add even 1/255 to any pixel before writing the PLY.

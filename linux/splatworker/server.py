@@ -41,6 +41,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import PRODUCT_NAME, PROTOCOL_VERSION, __version__
+from . import scheduler as sched
 from .backends import Backend, JobCancelled, JobContext, JobPaused, SubprocessBackend
 from .config import ConfigError, ServerSettings, TrainingConfig
 from .dataset import DatasetError, find_upload_root, parse_dataset
@@ -598,32 +599,17 @@ class JobManager:
     # --------------------------------------------------------------- worker
     def slot_takes(self, slot, job: Job) -> bool:
         """(Holding ``cond``.) Whether ``slot`` may start ``job`` now (slots.py: kinds, named slots, slow slots)."""
-        kind = job.spec.get("kind")
-        if self.lease_mode and kind == "process":
-            return False                 # the CPU pool runs it (gpulease.py)
-        pin = job.spec.get("pin")            # moving to a faster slot (migration)
-        if pin:
-            return pin == slot.id
-        reserved = self.reserved.get(slot.key)
-        if reserved and reserved != job.id:
-            return False                     # held for a job moving here
-        named = job.spec.get("slot")
-        if named:
-            return named == slot.id
-        if not slot.takes_kind(kind):
-            return False
-        if kind == "train" and slot.slower and not self._fits(slot, job):
-            return False
-        if kind == "train" and job.spec.get("trainer") == "gsplat" and slot.cuda is None and slot.key is not None:
-            return False                     # a GPU only the Vulkan trainer can use
-        if slot.slow:
-            # a slower GPU starts a waiting train job (block jobs too) only while every faster GPU is busy; the
-            # job moves to a faster one when it frees up (_migrate_to)
-            if kind != "train":
-                return False
-            fast = [s for s in self.slots if not s.slow and s.takes_kind("train")]
-            return all(s.key in self.running or s.key in self.reserved or s.key in self.leases for s in fast)
-        return True
+        return sched.slot_accepts_job(
+            slot,
+            job.id,
+            job.spec,
+            lease_mode=self.lease_mode,
+            reserved=self.reserved,
+            slots=self.slots,
+            running=self.running,
+            leases=self.leases,
+            fits_fn=lambda s: self._fits(s, job),
+        )
 
     def _dataset_size(self, dataset_id: str):
         """(photos, width, height) of a dataset, for memory estimates; cached."""
@@ -644,19 +630,7 @@ class JobManager:
     def _never_runs(self, job: Job) -> Optional[str]:
         """(Holding ``cond``.) Why no slot here could ever start this queued job, or None (it only waits for a busy
         GPU). Memory never blocks a fast slot, so this is about kinds, trainers and named slots."""
-        kind = job.spec.get("kind")
-        if kind == "pipeline" or (self.lease_mode and kind == "process"):
-            return None
-        want = job.spec.get("pin") or job.spec.get("slot")
-        cands = [s for s in self.slots if (not want or s.id == want) and s.takes_kind(kind)]
-        if kind == "train" and job.spec.get("trainer") == "gsplat":
-            cands = [s for s in cands if s.cuda is not None or s.key is None]
-        if cands:
-            return None
-        if want and not any(s.id == want for s in self.slots):
-            return f"waiting: GPU {want} isn't one of this worker's GPUs"
-        return f"waiting: no GPU here can run a {kind} job" + (" with gsplat (it needs an NVIDIA GPU)"
-                                                               if job.spec.get("trainer") == "gsplat" else "")
+        return sched.why_job_never_runs(job.spec, lease_mode=self.lease_mode, slots=self.slots)
 
     def _job_trainer(self, job: Job) -> Optional[str]:
         if job.spec.get("trainer"):
@@ -776,9 +750,10 @@ class JobManager:
                 self.queue = collections.deque(live)
                 if slot.key not in self.reserved and slot.key not in self.leases and self._can_migrate():
                     self._start_migration_locked(slot)     # a job on a slower GPU moves here (it pauses first)
-                mine = [] if slot.key in self.leases else [j for j in live if self.slot_takes(slot, self.jobs[j])]
-                if mine:
-                    best = max(mine, key=lambda j: (int(self.jobs[j].status.get("priority") or 0), -live.index(j)))
+                best = None if slot.key in self.leases else sched.pick_next_queued(
+                    live, self.jobs, lambda j: self.slot_takes(slot, j)
+                )
+                if best is not None:
                     self.queue.remove(best)
                     self.running[slot.key] = best
                     job = self.jobs[best]
@@ -795,7 +770,7 @@ class JobManager:
     @staticmethod
     def _quick(job: Job) -> bool:
         """Short interactive processing (the mask editor's preview): its own lane, never behind a camera solve."""
-        return (job.spec.get("request") or {}).get("task") == "maskpreview"
+        return sched.is_quick_job(job.spec)
 
     def _next_cpu_job(self, quick: bool) -> Optional[Job]:
         with self.cond:
@@ -803,10 +778,12 @@ class JobManager:
                 if self.stopping:
                     return None
                 live = [j for j in self.queue if j in self.jobs and self.jobs[j].state == "queued"]
-                mine = [j for j in live if self.jobs[j].spec.get("kind") == "process"
-                        and self._quick(self.jobs[j]) == quick]
-                if mine:
-                    best = max(mine, key=lambda j: (int(self.jobs[j].status.get("priority") or 0), -live.index(j)))
+                best = sched.pick_next_queued(
+                    live,
+                    self.jobs,
+                    lambda j: j.spec.get("kind") == "process" and self._quick(j) == quick,
+                )
+                if best is not None:
                     self.queue.remove(best)
                     job = self.jobs[best]
                     self.cpu_running[best] = self._home_slot().key
@@ -817,13 +794,7 @@ class JobManager:
     def _home_slot(self):
         """(Holding ``cond``.) The GPU a processing job's GPU stages use: the processing-capable slot with the
         fewest processing jobs on it; no such slot (no CUDA GPU): the default device, never waited for."""
-        from .slots import Slot
-
-        able = [s for s in self.slots if s.cuda is not None or s.key is None]
-        if not able:
-            return Slot(key=None)
-        load = collections.Counter(self.cpu_running.values())
-        return min(able, key=lambda s: (load[s.key], self.slots.index(s)))
+        return sched.select_home_slot(self.slots, self.cpu_running.values())
 
     def _cpu_loop(self, quick: bool) -> None:
         while True:
