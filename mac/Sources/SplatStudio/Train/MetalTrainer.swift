@@ -122,6 +122,10 @@ final class MetalTrainer: @unchecked Sendable {
     /// Correction used for views without their own (held-out views): the average learned one (see meanAppearance).
     private var apHoldout: MTLBuffer?
     private var apM1: [Float] = [], apM2: [Float] = [], apSteps: [Int] = [], apInit: [Float] = []
+    /// Per-photo camera pose refinement (config.poseRefinement): 64-stripe GPU accumulator + CPU PoseRefiner.
+    static let poseStripes = 64
+    private var poseAcc: MTLBuffer!
+    private(set) var poseRefiner: PoseRefiner?
     /// Learned skybox (config.skybox): background of every pixel = panorama(view direction). nil = constant background.
     private(set) var skybox: TrainSkybox?
     /// dL/dT_final per pixel when the skybox is on (sky_backward → rasterize_backward).
@@ -350,11 +354,12 @@ final class MetalTrainer: @unchecked Sendable {
         let compactFlag: UInt8 = compactMoments ? 1 : 0
         let hasAp: UInt8 = (config.appearanceCorrection && apParams != nil) ? 1 : 0
         let hasBg: UInt8 = (config.bilateralGrid && bgGrid != nil) ? 1 : 0
+        let hasPose: UInt8 = (config.poseRefinement && poseRefiner != nil) ? 1 : 0
         let nv = Int32(viewSpecs.count)
         let bgUpd = Int32(bgUpdates)
         out.append(contentsOf: Self.optStateMagic)
         appendVal(curStep); appendVal(curAdam); appendVal(curN)
-        appendVal(compactFlag); appendVal(hasAp); appendVal(hasBg); appendVal(UInt8(0))
+        appendVal(compactFlag); appendVal(hasAp); appendVal(hasBg); appendVal(hasPose)
         appendVal(nv); appendVal(bgUpd)
         for k in 0..<5 {
             let ra = Int(curN) * momentRowBytes(k).0, rb = Int(curN) * momentRowBytes(k).1
@@ -368,6 +373,9 @@ final class MetalTrainer: @unchecked Sendable {
         if hasBg == 1, let bgGrid {
             out.append(bgGrid.contents().assumingMemoryBound(to: UInt8.self), count: Int(nv) * Self.bgSize * 4)
             appendArr(bgM1); appendArr(bgM2); appendArr(bgSteps.map(Int32.init))
+        }
+        if hasPose == 1, let pr = poseRefiner {
+            appendArr(pr.e); appendArr(pr.m); appendArr(pr.v); appendVal(Int32(pr.steps))
         }
         return out
     }
@@ -413,7 +421,7 @@ final class MetalTrainer: @unchecked Sendable {
             }
             guard let savedStep = readVal(Int32.self), let savedAdam = readVal(Int32.self), let savedN = readVal(Int32.self),
                   let savedCompact = readVal(UInt8.self), let hasAp = readVal(UInt8.self), let hasBg = readVal(UInt8.self),
-                  let _ = readVal(UInt8.self), let savedNV = readVal(Int32.self), let savedBgUpd = readVal(Int32.self) else { return false }
+                  let hasPose = readVal(UInt8.self), let savedNV = readVal(Int32.self), let savedBgUpd = readVal(Int32.self) else { return false }
             guard Int(savedN) == n, (savedCompact != 0) == compactMoments, Int(savedNV) == viewSpecs.count else { return false }
             _ = savedStep
             // Verify total remaining size before mutating GPU buffers.
@@ -421,6 +429,7 @@ final class MetalTrainer: @unchecked Sendable {
             for k in 0..<5 { expected += n * (momentRowBytes(k).0 + momentRowBytes(k).1) }
             if hasAp == 1 { expected += Int(savedNV) * (48 + 48 + 48 + 4) }
             if hasBg == 1 { expected += Int(savedNV) * (Self.bgSize * 4 * 3 + 4) }
+            if hasPose == 1 { expected += Int(savedNV) * 9 * 8 * 3 + 4 }
             guard need(expected) else { return false }
             for k in 0..<5 {
                 let ra = n * momentRowBytes(k).0, rb = n * momentRowBytes(k).1
@@ -451,6 +460,17 @@ final class MetalTrainer: @unchecked Sendable {
                     bgSteps = st.map(Int.init)
                     bgUpdates = Int(savedBgUpd)
                 } else { off += gBytes * 3 + nv * 4 }
+            }
+            if hasPose == 1 {
+                let nv = Int(savedNV)
+                let pBytes = nv * 9 * 8
+                if config.poseRefinement, var pr = poseRefiner {
+                    pr.e.withUnsafeMutableBytes { memcpy($0.baseAddress!, base.advanced(by: off), pBytes) }; off += pBytes
+                    pr.m.withUnsafeMutableBytes { memcpy($0.baseAddress!, base.advanced(by: off), pBytes) }; off += pBytes
+                    pr.v.withUnsafeMutableBytes { memcpy($0.baseAddress!, base.advanced(by: off), pBytes) }; off += pBytes
+                    pr.steps = Int(base.advanced(by: off).loadUnaligned(as: Int32.self)); off += 4
+                    poseRefiner = pr
+                } else { off += pBytes * 3 + 4 }
             }
             adamStep = max(0, Int(savedAdam))
             return true
@@ -513,9 +533,9 @@ final class MetalTrainer: @unchecked Sendable {
     }
 
     /// Encodes pred += T_final · sky(dir) (the raster ran with a black background).
-    private func encodeSkyComposite(_ enc: MTLComputeCommandEncoder, v: TrainView, rp: inout RasterParams) {
+    private func encodeSkyComposite(_ enc: MTLComputeCommandEncoder, v: TrainView, worldToCam: simd_float4x4? = nil, rp: inout RasterParams) {
         guard let skybox else { return }
-        var sp = skybox.params(for: v, penalty: 0)
+        var sp = skybox.params(for: v, worldToCam: worldToCam, penalty: 0)
         enc.setBuffer(img, offset: 0, index: 0); enc.setBuffer(finalT, offset: 0, index: 1)
         enc.setBuffer(skybox.tex, offset: 0, index: 2)
         enc.setBytes(&sp, length: MemoryLayout<SkyParams>.stride, index: 3)
@@ -567,7 +587,11 @@ final class MetalTrainer: @unchecked Sendable {
         resid = ctx.buffer(hw * 4, label: "resid"); weights = ctx.buffer(hw * 4, label: "weights")
         mu = ctx.buffer(hw * 15 * 4, label: "mu"); dmaps = ctx.buffer(hw * 9 * 4, label: "dmaps")
         rawImg = ctx.buffer(hw * 12, label: "rawImg"); apGrad = ctx.buffer(64, label: "apGrad")
+        poseAcc = ctx.buffer(Self.poseStripes * 16 * 4, label: "poseAcc")
         skyDT = ctx.buffer(hw * 4, label: "skyDT")
+        if config.poseRefinement {
+            poseRefiner = PoseRefiner(viewCount: viewSpecs.count, lr: Double(config.poseRefinementLR), reg: Double(config.poseRefinementReg))
+        }
         if config.appearanceCorrection || config.bilateralGrid, Self.exposureLocked(viewSpecs.map(\.camera)) {
             // Locked exposure (SplatWork Capture): nothing to correct, and the extra freedom costs held-out quality
             // (bedroom, 8k: 21.20 dB with correction, 22.21 dB without) and drifts colours too bright.
@@ -1086,7 +1110,9 @@ final class MetalTrainer: @unchecked Sendable {
     private var step0 = 0
 
     private func forwardBackward(view v: TrainView, bg: SIMD3<Float>, optimize: Bool) throws -> (Float, Float) {
-        var u = uniforms(for: v, shDegree: activeSHDegree)
+        let poseActive = config.poseRefinement && optimize && !v.holdout && v.viewIdx >= 0 && step >= config.poseRefinementStart && poseRefiner != nil
+        let viewW2c = poseActive ? poseRefiner!.refinedWorldToCam(base: v.worldToCam, viewIdx: v.viewIdx) : v.worldToCam
+        var u = uniforms(forCamera: v.camera, worldToCam: viewW2c, width: v.width, height: v.height, shDegree: activeSHDegree)
         var rp = rasterParams(for: v, bg: skybox != nil ? .zero : bg)
         if skybox != nil { rp.sky = 1 }
         let tf0 = CACurrentMediaTime()
@@ -1101,7 +1127,7 @@ final class MetalTrainer: @unchecked Sendable {
             cb = ctx.queue.makeCommandBuffer()!; enc = cb.makeComputeCommandEncoder()!
         }
         encodeRaster(enc, rp: &rp)
-        encodeSkyComposite(enc, v: v, rp: &rp)
+        encodeSkyComposite(enc, v: v, worldToCam: viewW2c, rp: &rp)
         let apIndex = (config.appearanceCorrection && v.viewIdx >= 0) ? v.viewIdx : nil
         let bgIndex = (config.bilateralGrid && optimize && !v.holdout && v.viewIdx >= 0) ? v.viewIdx : nil
         if let bi = bgIndex, let bgGrid {
@@ -1170,7 +1196,7 @@ final class MetalTrainer: @unchecked Sendable {
             let train = optimize && !v.holdout
             if train { memset(skybox.grad.contents(), 0, skybox.count * 4) }
             let pen: Float = (v.sky != nil && v.skyCount > 0 && config.skyAlphaWeight > 0) ? -config.skyAlphaWeight / Float(v.skyCount) : 0
-            var sp = skybox.params(for: v, penalty: pen)
+            var sp = skybox.params(for: v, worldToCam: viewW2c, penalty: pen)
             var want: UInt32 = train ? 1 : 0
             enc.setBuffer(gradImg, offset: 0, index: 0); enc.setBuffer(finalT, offset: 0, index: 1)
             enc.setBuffer(skybox.tex, offset: 0, index: 2)
@@ -1219,7 +1245,11 @@ final class MetalTrainer: @unchecked Sendable {
         var reg2 = SIMD4<Float>(config.flatnessReg, binaryOn ? config.opacityBinaryReg : 0, 0, 0) / Float(max(n, 1))
         enc.setBytes(&reg2, length: 16, index: 17)
         enc.setBuffer(filter3dBuf, offset: 0, index: 18)
-        enc.dispatch1D(ctx.pipeline("preprocess_backward"), count: n)
+        if poseActive { memset(poseAcc.contents(), 0, Self.poseStripes * 16 * 4) }
+        var pStripes: UInt32 = poseActive ? UInt32(Self.poseStripes) : 0
+        enc.setBuffer(poseAcc, offset: 0, index: 19)
+        enc.setBytes(&pStripes, length: 4, index: 20)
+        enc.dispatchGroups(ctx.pipeline("preprocess_backward"), groups: (n + 255) / 256, threadsPerGroup: 256)
         enc.memoryBarrier(scope: .buffers)
         split("5 preprocess backward")
         if !optimize {
@@ -1275,6 +1305,14 @@ final class MetalTrainer: @unchecked Sendable {
         if s[7] > 0 { normalLoss = normalLoss * 0.95 + (s[6] / s[7]) * 0.05; normalCoverage = normalCoverage * 0.95 + s[7] / Float(v.width * v.height) * 0.05 }
         if let ai = apIndex, !v.holdout { updateAppearance(view: ai) }
         if let bi = bgIndex { updateBilagrid(view: bi) }
+        if poseActive {
+            let p = poseAcc.contents().bindMemory(to: Float.self, capacity: Self.poseStripes * 16)
+            var g15 = [Double](repeating: 0, count: 15)
+            for s in 0..<Self.poseStripes {
+                for k in 0..<15 { g15[k] += Double(p[s * 16 + k]) }
+            }
+            poseRefiner?.step(viewIdx: v.viewIdx, baseWorldToCam: v.worldToCam, grad15: g15)
+        }
         return (loss, psnr)
     }
 

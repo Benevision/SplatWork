@@ -35,6 +35,29 @@ inline void sh_basis(float3 d, int degree, thread float* b) {
     b[15] = SH_C3[6] * x * (xx - 3.0f*yy);
 }
 
+// d b_k / d(x, y, z) of the polynomial SH basis above (direction treated as free; caller projects out radial part).
+inline void sh_basis_grad(float3 d, int degree, thread float3* g) {
+    for (int k = 0; k < 16; k++) g[k] = float3(0.0f);
+    if (degree < 1) return;
+    float x = d.x, y = d.y, z = d.z;
+    g[1] = float3(0.0f, -SH_C1, 0.0f); g[2] = float3(0.0f, 0.0f, SH_C1); g[3] = float3(-SH_C1, 0.0f, 0.0f);
+    if (degree < 2) return;
+    float xx = x*x, yy = y*y, zz = z*z;
+    g[4] = SH_C2[0] * float3(y, x, 0.0f);
+    g[5] = SH_C2[1] * float3(0.0f, z, y);
+    g[6] = SH_C2[2] * float3(-2.0f*x, -2.0f*y, 4.0f*z);
+    g[7] = SH_C2[3] * float3(z, 0.0f, x);
+    g[8] = SH_C2[4] * float3(2.0f*x, -2.0f*y, 0.0f);
+    if (degree < 3) return;
+    g[9]  = SH_C3[0] * float3(6.0f*x*y, 3.0f*xx - 3.0f*yy, 0.0f);
+    g[10] = SH_C3[1] * float3(y*z, x*z, x*y);
+    g[11] = SH_C3[2] * float3(-2.0f*x*y, 4.0f*zz - xx - 3.0f*yy, 8.0f*y*z);
+    g[12] = SH_C3[3] * float3(-6.0f*x*z, -6.0f*y*z, 6.0f*zz - 3.0f*xx - 3.0f*yy);
+    g[13] = SH_C3[4] * float3(4.0f*zz - 3.0f*xx - yy, -2.0f*x*y, 8.0f*x*z);
+    g[14] = SH_C3[5] * float3(2.0f*x*z, -2.0f*y*z, xx - yy);
+    g[15] = SH_C3[6] * float3(3.0f*xx - 3.0f*yy, -6.0f*x*y, 0.0f);
+}
+
 inline float3x3 quat_to_rot(float4 q) { // q = (w, x, y, z), normalised
     float w = q.x, x = q.y, y = q.z, z = q.w;
     // Columns of R

@@ -88,8 +88,8 @@ final class TrainSkybox {
     var count: Int { width * height * 3 }
 
     /// Shader parameters for one view: s = B · Rᵀ · d_cam with B rows (right, up, forward), R = world → camera.
-    func params(for v: TrainView, penalty: Float) -> SkyParams {
-        let w = v.worldToCam
+    func params(for v: TrainView, worldToCam: simd_float4x4? = nil, penalty: Float) -> SkyParams {
+        let w = worldToCam ?? v.worldToCam
         let R = simd_float3x3(SIMD3(w.columns.0.x, w.columns.0.y, w.columns.0.z),
                               SIMD3(w.columns.1.x, w.columns.1.y, w.columns.1.z),
                               SIMD3(w.columns.2.x, w.columns.2.y, w.columns.2.z))

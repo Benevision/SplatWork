@@ -105,6 +105,12 @@ struct TrainingConfig: Codable, Equatable {
     /// stacking them on top of it. +2.2 dB held-out on a 649-photo bedroom capture (+3.4 dB together with
     /// moving-object masking off).
     var longAxisSplit = true
+    /// Per-photo camera pose refinement during training (6D rotation + 3D translation delta per view).
+    /// Off by default (experimental until measured across scenes).
+    var poseRefinement = false
+    var poseRefinementLR: Float = 1e-4
+    var poseRefinementReg: Float = 1e-6
+    var poseRefinementStart = 500
     /// Depth-normal consistency: surface normals of the rendered depth are pulled towards normals of the photo's
     /// sensor depth (LiDAR / stereo; or depth predicted by a depth model when there is none — depthPriors), so flat
     /// walls and floors train flat instead of bumpy. On by default since 2026-11-09: bedroom capture normals vs
@@ -148,6 +154,7 @@ struct TrainingConfig: Codable, Equatable {
         d(.transientMasking, &transientMasking); d(.transientSensitivity, &transientSensitivity); d(.transientStart, &transientStart)
         d(.transientMaxViewGap, &transientMaxViewGap)
         d(.depthEdgeAware, &depthEdgeAware); d(.anisotropyReg, &anisotropyReg); d(.anisotropyMaxRatio, &anisotropyMaxRatio); d(.longAxisSplit, &longAxisSplit)
+        d(.poseRefinement, &poseRefinement); d(.poseRefinementLR, &poseRefinementLR); d(.poseRefinementReg, &poseRefinementReg); d(.poseRefinementStart, &poseRefinementStart)
         d(.bigSplatReg, &bigSplatReg); d(.bigSplatMaxAngle, &bigSplatMaxAngle); d(.progressiveResolution, &progressiveResolution); d(.errorDrivenDensify, &errorDrivenDensify); d(.backgroundShell, &backgroundShell)
         d(.skybox, &skybox); d(.skyboxResolution, &skyboxResolution); d(.skyAlphaWeight, &skyAlphaWeight)
         d(.appearanceCorrection, &appearanceCorrection); d(.appearanceLR, &appearanceLR); d(.appearanceReg, &appearanceReg); d(.bilateralGrid, &bilateralGrid)

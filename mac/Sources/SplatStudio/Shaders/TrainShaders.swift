@@ -979,8 +979,16 @@ kernel void preprocess_backward(device const float* pos [[buffer(0)]],
                                 constant float2& big [[buffer(16)]],     // x: bigSplatReg/N, y: largest allowed tan(half-angle)
                                 constant float4& reg2 [[buffer(17)]],    // x: flatnessReg/N, y: opacityBinaryReg/N (0 before its start)
                                 device const float* filter3d [[buffer(18)]],
-                                uint i [[thread_position_in_grid]]) {
-    if (i >= cam.count) return;
+                                device atomic_float* poseAcc [[buffer(19)]],
+                                constant uint& poseStripes [[buffer(20)]],
+                                uint i [[thread_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint nsg [[simdgroups_per_threadgroup]],
+                                uint tg [[threadgroup_position_in_grid]]) {
+    float pose[15];
+    for (int k = 0; k < 15; k++) pose[k] = 0.0f;
+    if (i < cam.count) {
     float o = 1.0f / (1.0f + exp(-opLogit[i]));
     float3 sRaw = exp(float3(logScale[i*3], logScale[i*3+1], logScale[i*3+2]));
     float sf2 = (cam.flags & 4u) != 0u ? filter3d[i] : 0.0f;
@@ -1175,7 +1183,9 @@ kernel void preprocess_backward(device const float* pos [[buffer(0)]],
         gq = (gqn - q * dot(q, gqn)) / qlen;
         // SH colour
         float bsh[16];
-        float3 dir = normalize(p - cam.camPos.xyz);
+        float3 dv = p - cam.camPos.xyz;
+        float dlen = max(length(dv), 1e-12f);
+        float3 dir = dv / dlen;
         sh_basis(dir, deg, bsh);
         float3 raw = float3(0);
         int nc = (deg + 1) * (deg + 1);
@@ -1184,6 +1194,23 @@ kernel void preprocess_backward(device const float* pos [[buffer(0)]],
         float3 dc = float3(raw.x > 0 ? dcol.x : 0, raw.y > 0 ? dcol.y : 0, raw.z > 0 ? dcol.z : 0);
         for (int k = 0; k < nc; k++) {
             gSH[i*48 + k*3] = bsh[k] * dc.x; gSH[i*48 + k*3 + 1] = bsh[k] * dc.y; gSH[i*48 + k*3 + 2] = bsh[k] * dc.z;
+        }
+        if (deg > 0) {
+            float3 gb[16];
+            sh_basis_grad(dir, deg, gb);
+            float3 gdir = float3(0.0f);
+            for (int k = 1; k < nc; k++) {
+                float cd = dot(float3(sh[i*48 + k*3], sh[i*48 + k*3 + 1], sh[i*48 + k*3 + 2]), dc);
+                gdir += cd * gb[k];
+            }
+            float3 gproj = (gdir - dir * dot(dir, gdir)) / dlen;
+            gp += gproj;
+            pose[12] = -gproj.x; pose[13] = -gproj.y; pose[14] = -gproj.z;
+        }
+        if (poseStripes > 0u) {
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++) pose[r * 3 + c] = dt[r] * p[c] + Jm[0][r] * dT[0][c] + Jm[1][r] * dT[1][c];
+            pose[9] = dt.x; pose[10] = dt.y; pose[11] = dt.z;
         }
         // densification statistics (screen-space gradient in NDC units, like 3DGS)
         float2 g2 = rp.absGrad ? float2(A[10], A[11]) : dmean;
@@ -1198,6 +1225,16 @@ kernel void preprocess_backward(device const float* pos [[buffer(0)]],
     gScale[i*3] = gls.x; gScale[i*3+1] = gls.y; gScale[i*3+2] = gls.z;
     gQuat[i*4] = gq.x; gQuat[i*4+1] = gq.y; gQuat[i*4+2] = gq.z; gQuat[i*4+3] = gq.w;
     gOp[i] = gop;
+    }
+    if (poseStripes > 0u) {
+        uint slot = ((tg * nsg + sg) % poseStripes) * 16u;
+        for (int k = 0; k < 15; k++) {
+            float s = simd_sum(pose[k]);
+            if (lane == 0 && s != 0.0f) {
+                atomic_fetch_add_explicit(&poseAcc[slot + uint(k)], s, memory_order_relaxed);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- optimiser
