@@ -168,15 +168,18 @@ on every strategy and trainer.
 
 ### Milestone 2 — One trainer specification (1–2 weeks)
 
-- [ ] One defaults file (JSON) read or generated into `TrainingConfig.swift`, `config.py` and `config.cpp`; a test
-      on each side fails if a default differs.
+- [x] One defaults file (`shared/training_defaults.json`) checked in CI against `TrainingConfig.swift` (`swift test`),
+      `config.py` and `presets.py` (`pytest`), and `linux/vktrain/src/config.h` (`pytest`); 57 shared keys + 4 presets
+      verified verbatim. *Done 2026-12-22.*
 - [ ] Golden-config tests: the same small synthetic scene and seed through all three trainers; losses and
       gradients agree within tolerance. The Vulkan self-test already has the reference; extend it to gsplat and
       Metal.
 - [ ] Cross-trainer parity in the benchmark: the same scene scores within 0.3 dB on Metal, gsplat and Vulkan. A
       trainer that can't hold parity is labelled experimental and is never a default.
-- [ ] A Mac test target (`swift test`) in CI: parsers, block split and merge, config decoding (a wrong type must be
-      reported, not silently replaced by the default), upload batching, relocation maths.
+- [x] A Mac test target (`swift test` — `SplatStudioTests`) in CI (`mac-dev.yml`): config parity against
+      `shared/training_defaults.json`, tolerant decoding, `ZipReader` traversal/symlink security (F1), streaming PLY
+      + `antialiased` round-trip (Q13), `PoseRefiner` math/chain-rule gradients (D3), and `AutoClean` parity with
+      Linux. *Done 2026-12-22; expand to block split/merge and upload batching next.*
 - [ ] Split the 700-line `train()` in `trainer.py` and the scheduler out of `server.py`'s JobManager so loss terms
       and queue logic can be tested alone.
 
@@ -202,7 +205,13 @@ Adopt in this order; each is one measured change. Reimplement from the papers.
 - [ ] **Depth and normal priors applied only where views disagree** ("In Depth We Trust", 2026), not everywhere;
       normalise depth error by depth so the weight doesn't depend on scene units.
 - [ ] **Pose refinement during training** on by default for capture-pose and video datasets, once the benchmark
-      shows a gain (it exists on Linux, switched off; the Mac trainer has none).
+      shows a gain. *2026-12-22: ported `PoseRefiner` to the Mac Metal trainer (`PoseRefiner.swift`, exact SH direction
+      gradient + striped SIMD-reduced pose gradients in `preprocess_backward`, `SWOPT001` checkpoint persistence),
+      matching gsplat and Vulkan across all three trainers. Measured on ARKit LiDAR captures (2,000 steps, 1600 px,
+      600 k, `poseRefinementStart = 500`): room ordinary `19.10 → 19.08 dB` (`79s → 78s`, AbsRel `0.0446 → 0.0436`),
+      room low `18.63 → 18.70 dB`, van ordinary `19.62 → 19.54 dB`, van low `19.01 → 19.01 dB`. Zero runtime/RAM
+      overhead, but well-posed LiDAR captures are already within ±0.08 dB (below the +0.5 dB threshold), so
+      `poseRefinement` stays `false` by default (opt-in for noisy SfM / video solves).*
 - [ ] **Dense initialisation** (in progress in its own session): finish, measure against sparse initialisation
       (EDGS reports reaching 3DGS quality in a quarter of the time), make it the default only on a measured win.
 - [ ] **Novel-view consistency** (the sliding-door and haze reports): opacity binarisation late in training and

@@ -24,5 +24,13 @@ let package = Package(
                 .linkedFramework("Accelerate"),
             ]
         ),
+        .testTarget(
+            name: "SplatStudioTests",
+            dependencies: ["SplatStudio"],
+            path: "Tests/SplatStudioTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+            ]
+        ),
     ]
 )

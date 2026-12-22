@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "description": "Canonical TrainingConfig defaults and presets shared across Mac (Swift), Linux CUDA (Python), and Linux Vulkan (C++). Verified by Mac swift test and Linux pytest.",
+  "shared": {
+    "iterations": 30000,
+    "maxImageSize": 1600,
+    "shDegree": 3,
+    "shDegreeInterval": 1000,
+    "strategy": "mcmc",
+    "maxGaussians": 1500000,
+    "densifyStart": 500,
+    "densifyStop": 15000,
+    "densifyInterval": 100,
+    "densifyGradThreshold": 0.0002,
+    "absGrad": false,
+    "opacityReset": false,
+    "opacityResetInterval": 3000,
+    "pruneOpacity": 0.005,
+    "lrPosition": 0.00016,
+    "lrPositionFinal": 0.0000016,
+    "lrColor": 0.0025,
+    "lrSHRest": 0.000125,
+    "lrOpacity": 0.05,
+    "lrScale": 0.005,
+    "lrRotation": 0.001,
+    "ssimWeight": 0.2,
+    "opacityReg": 0.01,
+    "scaleReg": 0.01,
+    "noiseLR": 500000.0,
+    "antialiased": true,
+    "background": "random",
+    "initialOpacity": 0.1,
+    "randomInitCount": 100000,
+    "seed": 42,
+    "previewInterval": 500,
+    "evalInterval": 2000,
+    "transientMasking": false,
+    "transientSensitivity": 3.0,
+    "transientStart": 1000,
+    "transientMaxViewGap": 15.0,
+    "depthEdgeAware": true,
+    "anisotropyReg": 0.1,
+    "anisotropyMaxRatio": 10.0,
+    "normalWeight": 0.05,
+    "normalStart": 1000,
+    "flatnessReg": 0.0,
+    "depthPriors": "auto",
+    "longAxisSplit": true,
+    "poseRefinement": false,
+    "poseRefinementLR": 0.0001,
+    "poseRefinementReg": 0.000001,
+    "poseRefinementStart": 500,
+    "appearanceCorrection": true,
+    "appearanceLR": 0.02,
+    "appearanceReg": 0.001,
+    "progressiveResolution": false,
+    "backgroundShell": 0,
+    "optimizerPrecision": "fp32",
+    "skybox": "auto",
+    "skyboxResolution": 256,
+    "skyAlphaWeight": 0.05
+  },
+  "clientOverrides": {
+    "depthWeight": 0.1,
+    "bilateralGrid": true
+  },
+  "workerDefaults": {
+    "depthWeight": 0.0,
+    "bilateralGrid": false
+  },
+  "presets": {
+    "preview": {
+      "iterations": 5000,
+      "maxImageSize": 1000,
+      "maxGaussians": 300000,
+      "shDegree": 1,
+      "densifyStop": 4000
+    },
+    "balanced": {
+      "iterations": 15000,
+      "maxImageSize": 1400,
+      "maxGaussians": 800000,
+      "densifyStop": 12000
+    },
+    "high": {
+      "iterations": 30000,
+      "maxImageSize": 1600,
+      "maxGaussians": 1500000,
+      "densifyStop": 14000
+    },
+    "ultra": {
+      "iterations": 40000,
+      "maxImageSize": 2400,
+      "maxGaussians": 3000000,
+      "densifyStop": 19000
+    }
+  }
+}

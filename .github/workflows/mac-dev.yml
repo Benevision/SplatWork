@@ -8,7 +8,7 @@ name: Mac developer build
 on:
   push:
     branches: [main]
-    paths: ["mac/**", ".github/workflows/mac-dev.yml"]
+    paths: ["mac/**", "shared/**", ".github/workflows/mac-dev.yml"]
   workflow_dispatch:
 
 permissions:
@@ -29,6 +29,8 @@ jobs:
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
+      - name: Run Mac unit tests
+        run: swift test --package-path mac
       - name: Build SplatWork.app and .dmg
         run: |
           mac/scripts/build_app.sh

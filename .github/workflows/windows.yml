@@ -7,9 +7,9 @@ name: SplatWork for Windows
 on:
   push:
     branches: [main, "claude/windows-app-*"]
-    paths: ["linux/**", "tools/**", "windows/**", ".github/workflows/windows.yml"]
+    paths: ["linux/**", "tools/**", "shared/**", "windows/**", ".github/workflows/windows.yml"]
   pull_request:
-    paths: ["linux/**", "tools/**", "windows/**", ".github/workflows/windows.yml"]
+    paths: ["linux/**", "tools/**", "shared/**", "windows/**", ".github/workflows/windows.yml"]
   workflow_dispatch:
   # release.yml builds the release's Windows installer with this workflow
   workflow_call:

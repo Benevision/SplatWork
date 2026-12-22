@@ -6,6 +6,18 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **Metal trainer: in-training camera pose refinement (`PoseRefiner`, audit D3) & exact SH direction gradients.**
+  Ported the 9-parameter per-photo pose refiner (3D translation + 6D Gram-Schmidt rotation, `ΔT⁻¹ · w2c`) to Metal
+  (`PoseRefiner.swift`, striped SIMD-reduced pose gradients and exact `sh_basis_grad` in `preprocess_backward`,
+  persisted in `SWOPT001` checkpoints), bringing pose refinement to all three trainers. Measured on ARKit LiDAR
+  captures (2,000 steps, 600 k): room ordinary `19.10 → 19.08 dB` (`78s` vs `79s`), room low `18.63 → 18.70 dB`,
+  van ordinary `19.62 → 19.54 dB`, van low `19.01 → 19.01 dB` — zero overhead; stays `false` by default (opt-in
+  for noisy SfM/video solves).
+- **Single training defaults schema & Mac `swift test` CI suite (Milestone 2).** Added `shared/training_defaults.json`
+  (57 shared defaults + 4 presets) verified in CI against Swift (`SplatStudioTests`), Python (`splatworker.config` &
+  `studio.presets`), and C++ (`linux/vktrain/src/config.h`). Added `SplatStudioTests` to `mac/Package.swift` and
+  `mac-dev.yml` covering defaults parity, tolerant config decoding, `ZipReader` security (F1), streaming PLY +
+  `antialiased` round-trip (Q13), `PoseRefiner` finite-difference gradient checks, and `AutoClean` parity.
 - **Security & hardening (Milestone 1):**
   - Fixed high-severity finding **F1**: `ZipUtil.unzip` on macOS now extracts with `ZipReader.extract` (skipping
     symlinks, rejecting `..` / absolute paths, and verifying resolved parent paths stay inside the target directory)
