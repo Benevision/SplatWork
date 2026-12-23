@@ -255,7 +255,11 @@ than 0.3 dB, and drone held-out PSNR (16–18 dB throughout the history) is abov
       reusable `MTLBuffer` pool + background prefetch, per-step/eval `autoreleasepool`, reused `renderOut`, filtered
       `snapshot()`, and 4 MB streaming PLY export. 445-photo room capture (2,000 steps, 1600 px): images-loaded
       `3,431 → 91 MB`, peak footprint `8,384 → 2,054 MB` (flat, no save spike), same `1m 32s` wall time, held-out
-      `18.90 → 19.01 dB`.*
+      `18.90 → 19.01 dB`. Confirmed at 30,000 steps (`High` preset, 681-camera van, 86 held-out views, M4 Pro):
+      peak memory footprint dropped `27.71 GiB → 3.62 GiB` (`7.66×` lower, matching Spirula Studio's `3.61 GiB` at
+      `1.5×` the splat cap), wall time `29m 40s → 26m 13s` (`4.96×` faster than Spirula's `2h 10m`), held-out PSNR
+      `21.02 → 21.87 dB` (`+0.85 dB` vs old SplatWork, `+1.80 dB` vs Spirula's `20.07 dB`), surviving splats
+      `383,914 → 654,779` (faint share `15.3 % → 4.6 %`).*
 - [ ] **Solve:** global mapper first, incremental only when registration is poor (today `auto` runs both up to
       1,000 images); batch LightGlue pairs; keep descriptors on disk (the 9,824-view set needs about 40 GB in
       RAM); essential-matrix verification when intrinsics are known; a learned global descriptor for pair

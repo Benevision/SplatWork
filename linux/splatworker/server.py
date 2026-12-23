@@ -601,7 +601,7 @@ class JobManager:
         """(Holding ``cond``.) Whether ``slot`` may start ``job`` now (slots.py: kinds, named slots, slow slots)."""
         return sched.slot_accepts_job(
             slot,
-            job.id,
+            job.status.get("jobId"),
             job.spec,
             lease_mode=self.lease_mode,
             reserved=self.reserved,

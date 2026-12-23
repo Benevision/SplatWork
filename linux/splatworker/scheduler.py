@@ -18,7 +18,7 @@ def is_quick_job(spec: Dict[str, Any]) -> bool:
 
 def slot_accepts_job(
     slot: Slot,
-    job_id: str,
+    job_id: Optional[str],
     spec: Dict[str, Any],
     *,
     lease_mode: bool,

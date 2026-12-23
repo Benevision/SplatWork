@@ -6,6 +6,11 @@ SplatWork for Linux is published to its Flatpak repository on every change and c
 
 ## Unreleased
 
+- **30,000-step benchmark confirmed vs. Spirula Studio (681-camera Van, 86 held-out views, M4 Pro):** Current
+  SplatWork (`High` preset, 1.5 M cap) achieved **21.87 dB** held-out PSNR (`+0.85 dB` vs. earlier SplatWork's
+  `21.02 dB`, `+1.80 dB` vs. Spirula's `20.07 dB`), **3.62 GiB** peak memory footprint (down `7.66×` from `27.71 GiB`,
+  matching Spirula's `3.61 GiB` at 1.5× the splat cap), and **26m 13s** wall time (`4.96×` faster than Spirula's
+  `2h 10m`), with `654,779` surviving splats (`4.6 %` faint vs. `15.3 %`).
 - **Milestone 2 test & modularization pass:**
   - Expanded Mac `SplatStudioTests` (`13/13` passing in CI) with `BlockAndMathTests.swift` covering
     `BlockPartitioner` completeness/disjointness/camera assignment, `BlockMerger` overlap removal, `CropRegion`
